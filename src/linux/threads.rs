@@ -8,7 +8,6 @@
 //! which is the same thing in a single process (Linux keeps them apart, so a program that waits with
 //! `FUTEX_PRIVATE_FLAG` for the shared `CLONE_CHILD_CLEARTID` wake hangs there; here it is woken).
 
-use super::syscalls::PID;
 use crate::cpu::interpreter::Cpu;
 use crate::cpu::registers::CpuRegisters;
 use crate::mmu::memory::Memory;
@@ -81,13 +80,15 @@ struct Thread {
     io_timed: bool,
     /// That happened: the retried call must stop waiting.
     io_expired: bool,
+    /// Blocked in `wait4` for a child of its process: another task's exit wakes it.
+    waiting_child: bool,
     /// `prctl(PR_SET_NAME)`: at most 15 bytes, NUL-padded as the kernel keeps `comm`
     name: [u8; 16],
 }
 
 impl Thread {
     fn runnable(&self) -> bool {
-        self.wait.is_none() && !self.io_blocked
+        self.wait.is_none() && !self.io_blocked && !self.waiting_child
     }
 }
 
@@ -107,6 +108,8 @@ pub enum Step {
 }
 
 pub struct Threads {
+    /// The process id: the main thread's tid, and the leader whose exit status `wait` reports.
+    pid: u32,
     list: Vec<Thread>,
     current: usize,
     next_tid: u32,
@@ -116,27 +119,83 @@ pub struct Threads {
 
 impl Default for Threads {
     fn default() -> Self {
-        Self::new()
+        Self::new(1)
     }
 }
 
 impl Threads {
-    pub fn new() -> Self {
+    pub fn new(pid: u32) -> Self {
         Threads {
             list: vec![Thread {
-                tid: PID as u32,
+                tid: pid,
                 regs: None,
                 clear_child_tid: 0,
                 wait: None,
                 io_blocked: false,
                 io_timed: false,
                 io_expired: false,
+                waiting_child: false,
                 name: [0; 16],
             }],
             current: 0,
-            next_tid: PID as u32 + 1,
+            next_tid: pid + 1,
             leader_status: None,
+            pid,
         }
+    }
+
+    /// The threads of a child made by `clone` without `CLONE_THREAD`: exactly one, the calling thread as
+    /// the child's leader, with the caller's registers and `x0 = 0`. `stack` (0: unchanged), `tls` and
+    /// `clear_child_tid` are the clone arguments that shape the child, `name` the caller's `comm`.
+    pub fn forked(pid: u32, cpu: &Cpu, name: [u8; 16], stack: u64, tls: Option<u64>, clear_child_tid: u64) -> Self {
+        let mut regs = Box::new(cpu.regs.clone());
+        regs.write_x(0, 0);
+        if stack != 0 {
+            regs.sp = stack;
+        }
+        if let Some(tls) = tls {
+            regs.tpidr_el0 = tls;
+        }
+        Threads {
+            list: vec![Thread {
+                tid: pid,
+                regs: Some(regs),
+                clear_child_tid,
+                wait: None,
+                io_blocked: false,
+                io_timed: false,
+                io_expired: false,
+                waiting_child: false,
+                name,
+            }],
+            current: 0,
+            next_tid: pid + 1,
+            leader_status: None,
+            pid,
+        }
+    }
+
+    /// Whether any thread could run now (for the runner's task switch).
+    pub fn has_runnable(&self) -> bool {
+        self.list.iter().any(Thread::runnable)
+    }
+
+    /// Saves the running thread's registers before the runner leaves this task.
+    pub fn save_running(&mut self, cpu: &Cpu) {
+        self.list[self.current].regs = Some(Box::new(cpu.regs.clone()));
+    }
+
+    /// Loads the current thread's registers into `cpu` when the runner enters this task.
+    pub fn resume_running(&mut self, cpu: &mut Cpu) {
+        if let Some(regs) = self.list[self.current].regs.take() {
+            cpu.regs = *regs;
+        }
+        cpu.exclusive = None;
+    }
+
+    /// The current thread's name (`comm`), which a forked child inherits.
+    pub fn current_name(&self) -> [u8; 16] {
+        self.list[self.current].name
     }
 
     /// How many instructions the running thread may execute before the scheduler looks again.
@@ -203,6 +262,20 @@ impl Threads {
         self.switch_from_current(cpu)
     }
 
+    /// The running thread found no exited child in `wait4` while its children still run. The caller has
+    /// already pointed `pc` back at the `svc`; a child's exit wakes the thread and the call retries.
+    pub fn block_on_wait(&mut self, cpu: &mut Cpu) -> Step {
+        self.list[self.current].waiting_child = true;
+        self.switch_from_current(cpu)
+    }
+
+    /// A child of this process exited: every thread blocked in `wait4` may find it now.
+    pub fn wake_child_waiters(&mut self) {
+        for t in self.list.iter_mut() {
+            t.waiting_child = false;
+        }
+    }
+
     /// Whether the running thread's timed wait has just run out.
     pub fn take_expired(&mut self) -> bool {
         std::mem::take(&mut self.list[self.current].io_expired)
@@ -257,6 +330,7 @@ impl Threads {
             io_blocked: false,
             io_timed: false,
             io_expired: false,
+            waiting_child: false,
             name,
         });
         Step::Return(i64::from(tid))
@@ -362,7 +436,7 @@ impl Threads {
 
     fn exit_thread(&mut self, status: i32, cpu: &mut Cpu, mmu: &mut Memory) -> Step {
         let me = &self.list[self.current];
-        if me.tid == PID as u32 {
+        if me.tid == self.pid {
             self.leader_status = Some(status);
         }
         // CLONE_CHILD_CLEARTID: zero the word and wake one waiter, as the kernel does on thread exit
@@ -418,6 +492,7 @@ impl Threads {
                             .iter()
                             .map(|t| match &t.wait {
                                 Some(w) => format!("tid {} in futex on {:#x}", t.tid, w.addr),
+                                None if t.waiting_child => format!("tid {} waiting for a child", t.tid),
                                 None => format!("tid {} waiting to read or select", t.tid),
                             })
                             .collect();
@@ -447,7 +522,7 @@ mod tests {
     /// `clone` stops at `MAX_LIVE_THREADS` live threads (the main thread included) with `EAGAIN`.
     #[test]
     fn clone_is_eagain_at_the_live_thread_limit() {
-        let mut threads = Threads::new();
+        let mut threads = Threads::new(1);
         let mut cpu = Cpu::new();
         let mut mmu = Memory::new();
         mmu.map_range(0x10_000, 0x1000, Permission::READ_WRITE);
@@ -463,7 +538,7 @@ mod tests {
     /// The next id must be `EAGAIN`, not a host overflow panic.
     #[test]
     fn clone_is_eagain_when_tids_are_exhausted() {
-        let mut threads = Threads::new();
+        let mut threads = Threads::new(1);
         let mut cpu = Cpu::new();
         let mut mmu = Memory::new();
         mmu.map_range(0x10_000, 0x1000, Permission::READ_WRITE);

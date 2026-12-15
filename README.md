@@ -7,7 +7,7 @@ Three engines execute the same program, and the result is compared against a nam
 
 [![CI](https://github.com/hffgzktbcc-blip/ounce-core/actions/workflows/ci.yml/badge.svg)](https://github.com/hffgzktbcc-blip/ounce-core/actions/workflows/ci.yml)
 [![Differential](https://github.com/hffgzktbcc-blip/ounce-core/actions/workflows/differential.yml/badge.svg)](https://github.com/hffgzktbcc-blip/ounce-core/actions/workflows/differential.yml)
-[![Release](https://img.shields.io/github/v/release/hffgzktbcc-blip/ounce-core?style=flat-square&color=84b89e)](https://github.com/hffgzktbcc-blip/ounce-core/releases/latest)
+[![Release](https://img.shields.io/github/v/release/hffgzktbcc-blip/ounce-core?style=flat-square&color=84b89e)](https://github.com/hffgzktbcc-blip/ounce-core/releases/latest) [![Downloads](https://img.shields.io/github/downloads/hffgzktbcc-blip/ounce-core/total)](https://github.com/hffgzktbcc-blip/ounce-core/releases)
 [![MIT](https://img.shields.io/badge/License-MIT-84b89e?style=flat-square)](LICENSE)
 
 **[Try it in your browser](https://hffgzktbcc-blip.github.io/ounce-core/playground/)** · **[Latest release](https://github.com/hffgzktbcc-blip/ounce-core/releases/latest)** · **[Website](https://hffgzktbcc-blip.github.io/ounce-core/)**
@@ -29,16 +29,21 @@ Ounce-Core is not a faster QEMU. It is a *correctness* emulator: you run an ARM6
 
 Zero install: **[open the playground](https://hffgzktbcc-blip.github.io/ounce-core/playground/)**.
 
-On your machine, with the v1.0.1 release archive (Linux x86-64 and arm64, macOS Apple Silicon, Windows x86-64; no Intel Mac archive). This Linux/macOS example is the Apple Silicon one; pick your platform's archive from [Releases](https://github.com/hffgzktbcc-blip/ounce-core/releases/latest):
+On your machine, with the v1.1.1 release archive (Linux x86-64 and arm64, macOS Apple Silicon, Windows x86-64; no Intel Mac archive). This Linux/macOS example is the Apple Silicon one; pick your platform's archive from [Releases](https://github.com/hffgzktbcc-blip/ounce-core/releases/latest):
 
 ```bash
-curl -LO https://github.com/hffgzktbcc-blip/ounce-core/releases/download/v1.0.1/ounce-core-macos-arm64.tar.gz
+curl -LO https://github.com/hffgzktbcc-blip/ounce-core/releases/download/v1.1.1/ounce-core-macos-arm64.tar.gz
 tar xzf ounce-core-macos-arm64.tar.gz                 # gives ./ounce-core
 curl -LO https://raw.githubusercontent.com/hffgzktbcc-blip/ounce-core/main/tests/linux-elf/bin/hello.elf
 ./ounce-core run-elf hello.elf --trace-syscalls --report-json=report.json
 ```
 
 It prints `hello from aarch64 linux`, a `[run-elf] engine=Tier-3 instructions=17 syscalls=2` line, the system calls it made, and writes the JSON report. For Linux use `ounce-core-linux-x86_64.tar.gz` or `ounce-core-linux-arm64.tar.gz`; for Windows use `ounce-core-windows-x86_64.zip`. Each release ships `.sha256` files, `SHA256SUMS`, SBOMs and build attestations ([verify your download](docs/QUICKSTART.md#verify-your-download)). Also available: `cargo install ounce-core` and a [container](docs/QUICKSTART.md#install-from-cratesio-container-or-source).
+
+## Reproduce our results in one command
+`git clone --depth 1 https://github.com/hffgzktbcc-blip/ounce-core && cd ounce-core && bash scripts/reproduce.sh paper`
+The last line is the verdict: **MATCH** (same result we recorded), **DIFFERENT** (the numbers came out different) or **COULD NOT RUN** (something stopped it, which is useful to know too). Needs bash, curl, git and Python 3 on Linux or an Apple Silicon Mac. Other checks: `sgp4`, `tcc` ([all three](docs/REPRODUCE.md)).
+Tell us how it went: [I reproduced this (or tried to)](https://github.com/hffgzktbcc-blip/ounce-core/issues/new?template=reproduced.yml). Failed or different attempts are welcome.
 
 ## Science you can check
 
@@ -55,7 +60,7 @@ Each row is a published result rebuilt as a small program. Every receipt says wh
 | **108 published known-answer checks** | Small ARM64 programs check specification/reference vectors and paper numeric results against published expected values, and are compared with a native build. | **Not 108 paper reproductions.** The [check README](docs/verify/paper-checks/README.md) separates specification/reference vectors from paper-result evidence and names the three own-C machine checks. | [Folder](docs/verify/paper-checks/README.md) |
 | **Analogue Hawking radiation** | A classical computer simulation of a fluid-flow analogue of a black-hole horizon. No quantum hardware, not real black holes. | Its built-in self-test passed (matches Bogoliubov theory in the uniform case). A small configuration run under ounce-core matched native Python on an Apple M3 on all three engines (5,153,264,108 instructions, 16,907 system calls). The large 2,000-trajectory run was done natively on x86-64, outside the emulator. No script here builds the ARM64 Python folder it needs, so you cannot rerun this from the repo yet. | [Archive](https://github.com/hffgzktbcc-blip/ounce-artifacts/tree/main/analogue-hawking) · [how it was run](tools/analogue-hawking/OUNCE_RUN.md) |
 
-**Check one yourself:** [three copy-paste checks with the release download](docs/REPRODUCE.md#three-checks-with-the-release-download-no-rust-build), then tell us with the [I reproduced a result](https://github.com/hffgzktbcc-blip/ounce-core/issues/new?template=reproduced.yml) form.
+**Check one yourself:** [three copy-paste checks with the release download](docs/REPRODUCE.md#three-checks-with-the-release-download-no-rust-build), then tell us with the [I reproduced this (or tried to)](https://github.com/hffgzktbcc-blip/ounce-core/issues/new?template=reproduced.yml) form.
 
 All the science in one place: [science/](science/README.md). More dated receipts: [ounce-artifacts site map](https://github.com/hffgzktbcc-blip/ounce-artifacts/blob/main/SITEMAP.md). No outside developer has independently reproduced these results yet ([how to rerun one](docs/REPRODUCE.md); [paste your receipt in #896](https://github.com/hffgzktbcc-blip/ounce-core/issues/896)).
 
@@ -86,11 +91,11 @@ The long version is [VISION.md](docs/VISION.md): understand why programs fail, a
 
 ## Use QEMU (or GitHub's free native ARM runners) instead if...
 
-> Ounce-Core runs bounded, single-process ARM64 Linux programs. Pick something else when you need:
+> Ounce-Core runs bounded ARM64 Linux programs (one guest process at a time). Pick something else when you need:
 >
 > - **ARM containers or whole applications**: use QEMU, Docker with `binfmt`, or a native ARM machine.
 > - **CI on a public repository**: GitHub's `ubuntu-24.04-arm` runners are free and native.
-> - **`fork`, networking or real parallel threads**: not supported (threads run one at a time).
+> - **`execve`, networking or real parallel threads**: not supported (threads and forked processes run one at a time).
 > - **Speed**: on the one program measured, Tier-4 ran about 70 times slower than the chip ([measurement](docs/verify/long-run-speed/README.md)).
 > - **x86 programs on an ARM machine, or a whole operating system**: use QEMU full-system or Rosetta.
 
