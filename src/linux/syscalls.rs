@@ -11,6 +11,7 @@ use std::time::Instant;
 
 pub const EPERM: i64 = 1;
 pub(super) const E2BIG: i64 = 7;
+pub(super) const ENOEXEC: i64 = 8;
 pub const EAFNOSUPPORT: i64 = 97;
 pub const ENOENT: i64 = 2;
 pub const ESRCH: i64 = 3;
@@ -113,6 +114,8 @@ pub const SYS_FDATASYNC: u64 = 83;
 pub const SYS_EXIT: u64 = 93;
 pub const SYS_EXIT_GROUP: u64 = 94;
 pub const SYS_SET_TID_ADDRESS: u64 = 96;
+pub const SYS_EXECVE: u64 = 221;
+pub const SYS_EXECVEAT: u64 = 281;
 #[derive(Clone, Copy)]
 struct StatMeta {
     dev: u64,
@@ -227,7 +230,39 @@ pub struct ForkSpec {
     pub ctid: u64,
 }
 
+/// What an `execve`/`execveat` call hands the runner: the new program's image and its arguments.
+/// The syscall layer has already read the file and the strings; the runner loads the image.
+#[derive(Clone, PartialEq, Eq)]
+pub struct ExecSpec {
+    /// The normalized absolute guest path being executed (AT_EXECFN, `/proc/self/exe`).
+    pub path: String,
+    /// The new `argv` (empty when the caller passed NULL).
+    pub argv: Vec<String>,
+    /// The new `envp` (empty when the caller passed NULL).
+    pub envp: Vec<String>,
+    /// The bytes of the file being executed.
+    pub image: Vec<u8>,
+}
+
+impl std::fmt::Debug for ExecSpec {
+    /// The image is up to 256 MiB: the trace shows its size, not its bytes.
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ExecSpec")
+            .field("path", &self.path)
+            .field("argv", &self.argv)
+            .field("envp", &self.envp)
+            .field("image", &format_args!("{} bytes", self.image.len()))
+            .finish()
+    }
+}
+
 impl ForkSpec {
+    /// Whether the parent must sleep until the child execs or exits (`CLONE_VFORK`, what `vfork` and
+    /// `posix_spawn` pass): Linux's `wait_for_vfork_done`.
+    pub fn is_vfork(&self) -> bool {
+        self.flags & CLONE_VFORK != 0
+    }
+
     /// Where `CLONE_PARENT_SETTID` asks the parent's memory to receive the child tid.
     pub fn parent_settid(&self) -> Option<u64> {
         (self.flags & CLONE_PARENT_SETTID != 0).then_some(self.ptid)
@@ -236,6 +271,12 @@ impl ForkSpec {
     /// Where `CLONE_CHILD_SETTID` asks the child's memory to receive its tid.
     pub fn child_settid(&self) -> Option<u64> {
         (self.flags & CLONE_CHILD_SETTID != 0).then_some(self.ctid)
+    }
+
+    /// The low byte of the clone flags: the signal sent to the parent when the child exits
+    /// (what glibc's `fork` passes as `SIGCHLD`; 0 queues nothing).
+    pub fn exit_signal(&self) -> u64 {
+        self.flags & 0xff
     }
 
     /// The child's `TPIDR_EL0` under `CLONE_SETTLS`.
@@ -614,6 +655,8 @@ pub enum Outcome {
     Exit(i32),
     /// A fork-style `clone`: the runner creates the child task and returns its pid to the parent.
     Fork(ForkSpec),
+    /// `execve`/`execveat`: the runner replaces the task's image with this program.
+    Exec(ExecSpec),
     /// `wait4` found no exited child while its children still run: block the calling thread until one exits.
     WaitForChild,
     /// Syscall mode (or signal delivery) this layer does not implement; the string says which. Stops the run.
@@ -667,6 +710,8 @@ struct SharedPage {
 struct Child {
     pid: u32,
     status: Option<i32>,
+    /// The clone low byte: the signal queued on this process when the child exits.
+    exit_signal: u64,
 }
 
 #[derive(Clone)]
@@ -1758,20 +1803,75 @@ impl Process {
 
     /// The process state of a child made by fork: a copy of this process's files, working directory and
     /// signal handlers under a new `pid`, whose parent is this process. The child starts with no children
-    /// of its own (the parent's list would otherwise make it wait for its siblings).
+    /// of its own (the parent's list would otherwise make it wait for its siblings) and, as on Linux, no
+    /// pending signals (the parent's queued `SIGCHLD` must not be delivered again in the child).
     pub fn forked(&self, pid: u32) -> Self {
         let mut child = self.clone();
         child.ppid = self.pid;
         child.pid = pid;
         child.children.clear();
+        child.signals.clear();
         child
     }
 
-    /// Records a new child so `wait4` can find it.
-    pub fn add_child(&mut self, pid: u32) {
-        self.children.push(Child { pid, status: None });
+    /// The process state after a successful `execve`: the address-space bookkeeping starts over at
+    /// `brk_start`, descriptors with `O_CLOEXEC` close, caught signal handlers go back to default and
+    /// pending signals are dropped. The pid, ppid, children, working directory, `--root`, signal mask,
+    /// remaining files and the scratch file system stay, as on Linux.
+    pub(super) fn exec_reset(&mut self, brk_start: u64, execfn: &str, image: &[u8], auxv: Vec<u8>) {
+        let cloexec: Vec<u32> = self
+            .files
+            .iter()
+            .filter(|(_, f)| f.cloexec)
+            .map(|(&fd, _)| fd)
+            .collect();
+        for fd in cloexec {
+            self.close_fd(fd);
+        }
+        self.brk_start = brk_start;
+        self.brk_cur = brk_start;
+        self.brk_mapped_end = brk_start;
+        self.mmap_next = self.layout.mmap_base;
+        self.mmap_total = 0;
+        self.mappings.clear();
+        self.shared_pages.clear();
+        // as Linux's exec: caught handlers go back to default (ignored ones stay ignored), pending
+        // signals are dropped and the alternate stack is disabled; the blocked mask is kept
+        for action in &mut self.sigactions {
+            let handler = u64::from_le_bytes(action[0..8].try_into().unwrap());
+            if handler != 1 {
+                *action = [0; 32];
+            }
+        }
+        self.signals.clear();
+        self.alt_stack = [0, 2, 0];
+        self.cur_sp = 0;
+        self.wait_timed = false;
+        self.wait_expired = false;
+        self.auxv_data = auxv;
+        self.set_exe(execfn);
+        self.set_exe_image(image);
     }
 
+    /// The canonical `--root` directory, if the guest has one.
+    pub(super) fn host_root(&self) -> Option<&std::path::Path> {
+        self.host_root.as_deref()
+    }
+
+    /// Records a new child so `wait4` can find it, with the clone exit signal queued on
+    /// this process when it exits.
+    pub fn add_child(&mut self, pid: u32, exit_signal: u64) {
+        self.children.push(Child {
+            pid,
+            status: None,
+            exit_signal,
+        });
+    }
+
+    /// The clone exit signal recorded for `pid`, if this process forked it.
+    pub(super) fn child_exit_signal(&self, pid: u32) -> Option<u64> {
+        self.children.iter().find(|c| c.pid == pid).map(|c| c.exit_signal)
+    }
     /// The child `pid` exited with `status`: a later `wait4` reaps it.
     pub fn record_child_exit(&mut self, pid: u32, status: i32) {
         if let Some(child) = self.children.iter_mut().find(|c| c.pid == pid) {
@@ -1797,6 +1897,80 @@ impl Process {
             tls: a[3],
             ctid: a[4],
         })
+    }
+
+    /// `execve`/`execveat` of a plain path: reads the program's arguments and image and hands them to the
+    /// runner, which does the loading. `execveat` flags other than 0 (`AT_EMPTY_PATH`, `AT_SYMLINK_NOFOLLOW`)
+    /// are not supported.
+    fn sys_exec(
+        &mut self,
+        path_ptr: u64,
+        argv_ptr: u64,
+        envp_ptr: u64,
+        dirfd: i64,
+        flags: u64,
+        mmu: &Memory,
+    ) -> Outcome {
+        if flags != 0 {
+            return Outcome::Return(-EOPNOTSUPP);
+        }
+        let path = match read_path(path_ptr, mmu) {
+            Ok(p) if p.is_empty() => return Outcome::Return(-ENOENT),
+            Ok(p) => p,
+            Err(e) => return Outcome::Return(e),
+        };
+        let norm = match self
+            .resolve(dirfd, &path)
+            .and_then(|n| self.resolve_scratch_links(&n, true))
+        {
+            Ok(n) => n,
+            Err(e) => return Outcome::Return(e),
+        };
+        let argv = match read_string_vec(argv_ptr, mmu) {
+            Ok(v) => v,
+            Err(e) => return Outcome::Return(e),
+        };
+        let envp = match read_string_vec(envp_ptr, mmu) {
+            Ok(v) => v,
+            Err(e) => return Outcome::Return(e),
+        };
+        match self.read_executable(&norm) {
+            Ok(image) => Outcome::Exec(ExecSpec {
+                path: norm,
+                argv,
+                envp,
+                image,
+            }),
+            Err(e) => Outcome::Return(e),
+        }
+    }
+
+    /// The bytes of the file `norm` names, as `exec` would read them: a scratch inode from memory, anything
+    /// else from under `--root`. A directory is `EACCES`, as on Linux.
+    fn read_executable(&self, norm: &str) -> Result<Vec<u8>, i64> {
+        if self.is_allowed_path(norm) {
+            if norm == "/tmp" || norm == "/var/tmp" {
+                return Err(-EACCES);
+            }
+            let Some(&ino) = self.dentries.get(norm) else {
+                return Err(-ENOENT);
+            };
+            return match self.inodes.get(&ino).map(|i| &i.kind) {
+                Some(InodeKind::Regular(data)) => Ok(data.clone()),
+                _ => Err(-EACCES),
+            };
+        }
+        let real = self.host_lookup(norm, true)?;
+        let Ok(meta) = std::fs::metadata(&real) else {
+            return Err(-ENOENT);
+        };
+        if !meta.is_file() {
+            return Err(-EACCES);
+        }
+        if meta.len() > MAX_HOST_FILE {
+            return Err(-EFBIG);
+        }
+        std::fs::read(&real).map_err(|_| -EACCES)
     }
 
     /// `wait4(pid, status, options, rusage)`: reaps one exited child, `WaitForChild` when a child still runs
@@ -2226,6 +2400,9 @@ impl Process {
                 Err(e) => e,
             },
             SYS_CLONE3 => -ENOSYS,
+            SYS_EXECVE => return self.sys_exec(a[0], a[1], a[2], AT_FDCWD, 0, mmu),
+            // execveat(dirfd, path, argv, envp, flags)
+            SYS_EXECVEAT => return self.sys_exec(a[1], a[2], a[3], a[0] as i64, a[4], mmu),
             SYS_WAIT4 => return self.sys_wait4(a, mmu),
             SYS_EPOLL_CREATE1 => self.sys_epoll_create1(a[0]),
             SYS_EPOLL_CTL => self.sys_epoll_ctl(a, mmu, out),
@@ -7081,6 +7258,24 @@ fn read_path(ptr: u64, mmu: &Memory) -> Result<String, i64> {
         bytes.push(b[0]);
     }
     Err(-ENAMETOOLONG)
+}
+
+/// The NUL-terminated strings an `argv`/`envp` vector points at; a NULL vector is empty, as on Linux. Bounded
+/// like the kernel's argument space: a vector that never ends is `E2BIG`.
+fn read_string_vec(ptr: u64, mmu: &Memory) -> Result<Vec<String>, i64> {
+    const MAX_ARG_STRINGS: usize = 1 << 16;
+    if ptr == 0 {
+        return Ok(Vec::new());
+    }
+    let mut strings = Vec::new();
+    for i in 0..MAX_ARG_STRINGS {
+        let p = mmu.read_u64(ptr.wrapping_add((i as u64) * 8)).map_err(|_| -EFAULT)?;
+        if p == 0 {
+            return Ok(strings);
+        }
+        strings.push(read_path(p, mmu)?);
+    }
+    Err(-E2BIG)
 }
 
 /// Looks up guest path `norm` under the host directory `root` as if `root` were the guest's `/` (a chroot). Each

@@ -82,13 +82,15 @@ struct Thread {
     io_expired: bool,
     /// Blocked in `wait4` for a child of its process: another task's exit wakes it.
     waiting_child: bool,
+    /// Blocked in a `CLONE_VFORK` clone until this child execs or exits (Linux's `wait_for_vfork_done`).
+    vfork_child: Option<u32>,
     /// `prctl(PR_SET_NAME)`: at most 15 bytes, NUL-padded as the kernel keeps `comm`
     name: [u8; 16],
 }
 
 impl Thread {
     fn runnable(&self) -> bool {
-        self.wait.is_none() && !self.io_blocked && !self.waiting_child
+        self.wait.is_none() && !self.io_blocked && !self.waiting_child && self.vfork_child.is_none()
     }
 }
 
@@ -135,6 +137,7 @@ impl Threads {
                 io_timed: false,
                 io_expired: false,
                 waiting_child: false,
+                vfork_child: None,
                 name: [0; 16],
             }],
             current: 0,
@@ -166,6 +169,7 @@ impl Threads {
                 io_timed: false,
                 io_expired: false,
                 waiting_child: false,
+                vfork_child: None,
                 name,
             }],
             current: 0,
@@ -211,6 +215,35 @@ impl Threads {
     /// Whether only one guest thread exists.
     pub fn is_single(&self) -> bool {
         self.list.len() == 1
+    }
+
+    /// `execve` in this process: the calling thread takes over the leader's identity (`gettid` is the
+    /// pid again, as Linux's `de_thread` makes it) and every other thread is gone, however it was
+    /// blocked (futex, I/O, a child wait or a vfork wait): Linux kills them all, and here their table
+    /// entries, saved registers and waits are dropped with them. Their `clear_child_tid` words are not
+    /// zeroed first: on Linux that write lands in the old address space `exec` is discarding, so it is
+    /// unobservable in the new image, and robust-futex lists are not walked for a killed thread either
+    /// (they are not walked on thread exit either; see `set_robust_list`). The state exec clears (a
+    /// `clear_child_tid` address, a futex or I/O wait, `comm`) starts over. Tids are never reused, so
+    /// the next id handed out stays above every one given so far. The caller has already put the new
+    /// image's entry in the registers.
+    pub fn exec_reset(&mut self) {
+        let old = self.list[self.current].tid;
+        self.next_tid = self.next_tid.max(old.saturating_add(1));
+        self.list = vec![Thread {
+            tid: self.pid,
+            regs: None,
+            clear_child_tid: 0,
+            wait: None,
+            io_blocked: false,
+            io_timed: false,
+            io_expired: false,
+            waiting_child: false,
+            vfork_child: None,
+            name: [0; 16],
+        }];
+        self.current = 0;
+        self.leader_status = None;
     }
 
     /// Whether `tid` names a live thread of this process (for `tkill`/`tgkill`).
@@ -276,6 +309,22 @@ impl Threads {
         }
     }
 
+    /// The running thread cloned with `CLONE_VFORK`: it sleeps until `child` execs or exits, as Linux's
+    /// `wait_for_vfork_done` does. Another thread of the process may still run.
+    pub fn block_on_vfork(&mut self, child: u32, cpu: &mut Cpu) -> Step {
+        self.list[self.current].vfork_child = Some(child);
+        self.switch_from_current(cpu)
+    }
+
+    /// `child` exec'd or exited: a thread of this process waiting on it may run again.
+    pub fn wake_vfork_waiters(&mut self, child: u32) {
+        for t in self.list.iter_mut() {
+            if t.vfork_child == Some(child) {
+                t.vfork_child = None;
+            }
+        }
+    }
+
     /// Whether the running thread's timed wait has just run out.
     pub fn take_expired(&mut self) -> bool {
         std::mem::take(&mut self.list[self.current].io_expired)
@@ -331,6 +380,7 @@ impl Threads {
             io_timed: false,
             io_expired: false,
             waiting_child: false,
+            vfork_child: None,
             name,
         });
         Step::Return(i64::from(tid))
@@ -493,7 +543,10 @@ impl Threads {
                             .map(|t| match &t.wait {
                                 Some(w) => format!("tid {} in futex on {:#x}", t.tid, w.addr),
                                 None if t.waiting_child => format!("tid {} waiting for a child", t.tid),
-                                None => format!("tid {} waiting to read or select", t.tid),
+                                None => match t.vfork_child {
+                                    Some(child) => format!("tid {} waiting for vfork child {}", t.tid, child),
+                                    None => format!("tid {} waiting to read or select", t.tid),
+                                },
                             })
                             .collect();
                         return Step::Deadlock(format!(
@@ -554,5 +607,89 @@ mod tests {
             Step::Return(v) if v == -EAGAIN
         ));
         assert_eq!(threads.list.len(), 2);
+    }
+
+    /// `execve` leaves one thread, the leader identity, and never lets a tid be reused.
+    #[test]
+    fn exec_reset_leaves_one_thread_with_the_leader_identity() {
+        let mut threads = Threads::new(1);
+        let mut cpu = Cpu::new();
+        let mut mmu = Memory::new();
+        mmu.map_range(0x10_000, 0x1000, Permission::READ_WRITE);
+        let clone = [THREAD_SHARE, 0, 0, 0, 0, 0];
+        assert!(matches!(
+            threads.syscall(SYS_CLONE, clone, &mut cpu, &mut mmu),
+            Step::Return(2)
+        ));
+        assert!(!threads.is_single());
+        let next = threads.next_tid;
+        threads.exec_reset();
+        assert!(threads.is_single());
+        assert_eq!(threads.current_tid(), 1);
+        assert_eq!(threads.next_tid, next, "a tid once handed out is never reused");
+    }
+
+    /// `execve` by a thread that is not the leader: the caller survives with the leader's identity
+    /// (tid == pid), the old leader and its tid are gone, and a leader exit status recorded earlier
+    /// does not carry into the new image.
+    #[test]
+    fn exec_reset_from_a_non_leader_takes_the_leader_identity() {
+        let mut threads = Threads::new(7);
+        let mut cpu = Cpu::new();
+        let mut mmu = Memory::new();
+        mmu.map_range(0x10_000, 0x1000, Permission::READ_WRITE);
+        let clone = [THREAD_SHARE, 0, 0, 0, 0, 0];
+        assert!(matches!(
+            threads.syscall(SYS_CLONE, clone, &mut cpu, &mut mmu),
+            Step::Return(8)
+        ));
+        threads.leader_status = Some(3);
+        threads.current = 1;
+        threads.exec_reset();
+        assert!(threads.is_single());
+        assert_eq!(threads.current_tid(), 7, "the caller is the leader in the new image");
+        assert!(!threads.is_live(8), "the caller's old tid is gone");
+        assert_eq!(threads.leader_status, None, "the old leader's exit status is discarded");
+        assert_eq!(threads.next_tid, 9, "a tid once handed out is never reused");
+    }
+
+    /// Threads blocked in a syscall when another thread execs are terminated with the rest of the
+    /// table: a futex waiter, an I/O-blocked reader and a child waiter all go, and the survivor is
+    /// the one runnable thread of the new image.
+    #[test]
+    fn exec_reset_terminates_threads_blocked_in_syscalls() {
+        let mut threads = Threads::new(1);
+        let mut cpu = Cpu::new();
+        let mut mmu = Memory::new();
+        mmu.map_range(0x10_000, 0x1000, Permission::READ_WRITE);
+        let clone = [THREAD_SHARE, 0, 0, 0, 0, 0];
+        for tid in [2, 3, 4] {
+            assert!(matches!(
+                threads.syscall(SYS_CLONE, clone, &mut cpu, &mut mmu),
+                Step::Return(v) if v == i64::from(tid)
+            ));
+        }
+        // tid 2 in a futex wait, tid 3 blocked reading, tid 4 waiting for a child; tid 1 (current) execs
+        threads.list[1].wait = Some(Wait {
+            addr: 0x10_000,
+            bitset: u32::MAX,
+            timed: true,
+        });
+        threads.list[1].clear_child_tid = 0x10_004;
+        threads.list[2].io_blocked = true;
+        threads.list[3].waiting_child = true;
+        assert!(!threads.is_single());
+        threads.exec_reset();
+        assert!(threads.is_single());
+        assert_eq!(threads.current_tid(), 1);
+        for tid in [2, 3, 4] {
+            assert!(!threads.is_live(tid), "tid {tid} is terminated by the exec");
+        }
+        assert!(threads.has_runnable(), "the surviving thread can run the new image");
+        assert!(
+            threads.list[0].wait.is_none() && !threads.list[0].io_blocked && !threads.list[0].waiting_child,
+            "no blocked state carries into the new image"
+        );
+        assert_eq!(threads.next_tid, 5, "a tid once handed out is never reused");
     }
 }

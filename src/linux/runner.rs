@@ -2,14 +2,14 @@
 
 use super::elf::{self, ElfError};
 use super::layout::Layout;
-use super::signals::SyncFault;
+use super::signals::{SIGCHLD, SyncFault};
 use super::syscalls::{
-    EAGAIN, EFAULT, ForkSpec, LOCK_NB, MSG_DONTWAIT, Outcome, Output, Process, RWF_NOWAIT, SYS_EPOLL_PWAIT, SYS_FLOCK,
-    SYS_PREADV2, SYS_PSELECT6, SYS_READ, SYS_READV,
+    E2BIG, EAGAIN, EFAULT, ENOENT, ENOEXEC, ExecSpec, ForkSpec, LOCK_NB, MSG_DONTWAIT, Outcome, Output, Process,
+    RWF_NOWAIT, SYS_EPOLL_PWAIT, SYS_FLOCK, SYS_PREADV2, SYS_PSELECT6, SYS_READ, SYS_READV,
 };
 use super::threads::{SYS_TGKILL, SYS_TKILL, Step, Threads};
 use crate::cpu::tier2_jit::BlockExit;
-use crate::cpu::{Cpu, CpuEngine, CpuError, CpuTier, StepResult};
+use crate::cpu::{Cpu, CpuEngine, CpuError, CpuRegisters, CpuTier, StepResult};
 use crate::mmu::Memory;
 use crate::run_report::{self, RunReport};
 
@@ -231,6 +231,8 @@ pub(super) enum SvcAction {
     Continue,
     /// A fork-style `clone`: the runner creates the child task and gives the parent its pid.
     Forked(ForkSpec),
+    /// `execve`/`execveat`: the runner replaces the current task's image.
+    Exec(ExecSpec),
     /// Every thread of this task is blocked: another task may run instead.
     Blocked {
         pc: u64,
@@ -361,6 +363,9 @@ pub(super) fn handle_svc(
             }
         }
         Outcome::Fork(spec) => SvcAction::Forked(spec),
+        // as on Linux, every other thread dies on exec and only the caller survives, as the leader;
+        // `exec_task` drops the rest of the thread table once the new image has loaded
+        Outcome::Exec(spec) => SvcAction::Exec(spec),
         Outcome::BudgetExhausted(why) => SvcAction::Stop(SvcStop::Budget { pc, why }),
         Outcome::Unimplemented(why) => SvcAction::Stop(SvcStop::Unimplemented { pc, nr, why }),
         Outcome::UnknownSyscall(why) if proc.strict_syscalls => SvcAction::Stop(SvcStop::Unimplemented { pc, nr, why }),
@@ -758,7 +763,7 @@ impl TaskTable {
         {
             return Err(-EFAULT);
         }
-        parent.proc.add_child(pid);
+        parent.proc.add_child(pid, spec.exit_signal());
         let child_proc = parent.proc.forked(pid);
         let threads = Threads::forked(
             pid,
@@ -806,13 +811,20 @@ impl TaskTable {
     /// Records the current task's exit status in its parent, whose threads waiting in `wait4` wake,
     /// and removes it from the table. The status stays in the parent's child list (a zombie without
     /// the address space), so a fork/wait loop does not keep every dead child's memory.
+    /// A `CLONE_VFORK` parent sleeping on this child wakes too, exec or not, as on Linux.
     /// Returns the exiting task's pid.
     fn exit_current(&mut self, status: i32) -> u32 {
         let task = &self.tasks[self.current];
         let (pid, ppid) = (task.proc.pid, task.proc.ppid);
         if let Some(parent) = self.tasks.iter_mut().find(|t| t.proc.pid == ppid) {
             parent.proc.record_child_exit(pid, status);
+            // as on Linux, the parent is told: queue its clone exit signal (`SIGCHLD` for a
+            // fork). It is delivered at the parent's next syscall boundary, after a retried
+            // `wait4` returns; a parent with no task left gets nothing (orphan, gap #7).
+            let exit_signal = parent.proc.child_exit_signal(pid).unwrap_or(SIGCHLD);
+            parent.proc.queue_child_exit_signal(exit_signal, pid, status);
             parent.threads.wake_child_waiters();
+            parent.threads.wake_vfork_waiters(pid);
         }
         self.tasks.remove(self.current);
         if self.current >= self.tasks.len() {
@@ -820,6 +832,159 @@ impl TaskTable {
         }
         pid
     }
+
+    /// The current task cloned with `CLONE_VFORK`: its calling thread sleeps until `child` execs or exits.
+    fn block_on_vfork(&mut self, child: u32, cpu: &mut Cpu) -> Step {
+        self.tasks[self.current].threads.block_on_vfork(child, cpu)
+    }
+
+    /// The current task exec'd: a parent sleeping in `CLONE_VFORK` on it may run again.
+    fn wake_vfork_parent(&mut self) {
+        let (pid, ppid) = (self.tasks[self.current].proc.pid, self.tasks[self.current].proc.ppid);
+        if let Some(parent) = self.tasks.iter_mut().find(|t| t.proc.pid == ppid) {
+            parent.threads.wake_vfork_waiters(pid);
+        }
+    }
+}
+
+/// A program image loaded into a fresh address space with its initial stack, ready to run.
+struct LoadedProgram {
+    mmu: Memory,
+    image: elf::Image,
+    /// The first pc: the interpreter's entry when there is one, else the program's.
+    start: u64,
+    sp: u64,
+    auxv: Vec<u8>,
+}
+
+/// Why a program image could not be loaded. The text is the `run-elf` start-up diagnosis.
+enum LoadError {
+    Elf(ElfError),
+    InterpNeedsRoot(String),
+    InterpRead {
+        path: String,
+        root: std::path::PathBuf,
+        err: std::io::Error,
+    },
+    InterpLoad {
+        path: String,
+        err: ElfError,
+    },
+    Stack(ElfError),
+}
+
+impl std::fmt::Display for LoadError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            LoadError::Elf(e) => write!(f, "cannot load ELF: {e}"),
+            LoadError::InterpNeedsRoot(path) => write!(
+                f,
+                "dynamically linked: its program interpreter {path} must come from --root=DIR, a folder that contains {path}"
+            ),
+            LoadError::InterpRead { path, root, err } => write!(
+                f,
+                "cannot read the program interpreter {path} under --root={}: {err}",
+                root.display()
+            ),
+            LoadError::InterpLoad { path, err } => write!(f, "cannot load the program interpreter {path}: {err}"),
+            LoadError::Stack(e) => write!(f, "cannot build process stack: {e}"),
+        }
+    }
+}
+
+/// The errno an `execve` returns for a load failure, leaving the old image running.
+fn exec_errno(e: &LoadError) -> i64 {
+    match e {
+        LoadError::Elf(_) | LoadError::InterpLoad { .. } => -ENOEXEC,
+        LoadError::InterpNeedsRoot(_) | LoadError::InterpRead { .. } => -ENOENT,
+        LoadError::Stack(_) => -E2BIG,
+    }
+}
+
+/// Loads `elf_bytes` into a fresh address space and builds its initial stack: the start shared by a
+/// run and by `execve`. A `PT_INTERP` program starts at its interpreter's entry, which must come
+/// from `root`.
+fn load_program(
+    elf_bytes: &[u8],
+    argv: &[String],
+    envp: &[String],
+    execfn: &str,
+    root: Option<&std::path::Path>,
+    deterministic: bool,
+) -> Result<LoadedProgram, LoadError> {
+    let layout = Layout::emulated();
+    let mut mmu = Memory::new();
+    let mut image = elf::load(elf_bytes, &mut mmu, &layout).map_err(LoadError::Elf)?;
+    let mut start = image.entry;
+    // PT_INTERP: the program interpreter (ld.so) comes from --root, runs first at its own base and starts the program
+    if let Some(path) = image.interp.clone() {
+        let Some(root) = root else {
+            return Err(LoadError::InterpNeedsRoot(path));
+        };
+        let bytes = super::syscalls::read_under_root(root, &path).map_err(|err| LoadError::InterpRead {
+            path: path.clone(),
+            root: root.to_path_buf(),
+            err,
+        })?;
+        let ld = elf::load_at(&bytes, &mut mmu, layout.interp_base, &layout).map_err(|err| LoadError::InterpLoad {
+            path: path.clone(),
+            err,
+        })?;
+        image.at_base = ld.base;
+        start = ld.entry;
+    }
+    let at_random = elf::at_random_bytes(deterministic);
+    let (sp, auxv) = elf::build_stack_with_auxv(&mut mmu, &layout, &image, argv, envp, execfn, at_random)
+        .map_err(LoadError::Stack)?;
+    if elf::executable_stack(elf_bytes) {
+        let stack = layout.stack_size as usize;
+        mmu.protect_range(layout.stack_bottom(), stack, crate::mmu::Permission::READ_WRITE_EXECUTE);
+    }
+    Ok(LoadedProgram {
+        mmu,
+        image,
+        start,
+        sp,
+        auxv,
+    })
+}
+
+/// `execve` in the current task: a freshly loaded image replaces its address space and the registers
+/// go to the new entry. The process (pid, ppid, cwd, `--root`, files without `O_CLOEXEC`, signal mask)
+/// stays; [`Process::exec_reset`] closes the rest. Only a successful load reaches the resets, so a
+/// failed exec leaves every thread of the old image running, as on Linux. An error is the errno the
+/// old image gets back.
+fn exec_task(
+    task: &mut Task,
+    cpu: &mut Cpu,
+    engine: &mut CpuEngine,
+    spec: ExecSpec,
+    opts: &Options,
+    image: &mut elf::Image,
+) -> Result<(), i64> {
+    let root = task.proc.host_root().map(std::path::Path::to_path_buf);
+    let loaded = load_program(
+        &spec.image,
+        &spec.argv,
+        &spec.envp,
+        &spec.path,
+        root.as_deref(),
+        opts.deterministic,
+    )
+    .map_err(|e| exec_errno(&e))?;
+    let brk_start = loaded.image.brk_start;
+    task.mmu = loaded.mmu;
+    task.proc.exec_reset(brk_start, &spec.path, &spec.image, loaded.auxv);
+    task.threads.exec_reset();
+    cpu.regs = CpuRegisters::new();
+    cpu.regs.pc = loaded.start;
+    cpu.regs.sp = loaded.sp;
+    cpu.exclusive = None;
+    // compiled code for the old image must never run in the new one
+    cpu.jit.invalidate_all();
+    engine.flush_after_exec();
+    *image = loaded.image;
+    Ok(())
 }
 
 fn run_traced(
@@ -835,67 +1000,26 @@ fn run_traced(
     if opts.tier == CpuTier::Native {
         return run_native_elf(elf_bytes, argv, opts, stdin, out);
     }
-    let mut mmu = Memory::new();
     let layout = Layout::emulated();
-    let mut image = match elf::load(elf_bytes, &mut mmu, &layout) {
-        Ok(i) => i,
-        Err(e @ (ElfError::NotElf | ElfError::Unsupported(_) | ElfError::Malformed(_))) => {
-            return fail(
-                format!("cannot load ELF: {e}"),
-                EXIT_LOAD_ERROR,
-                StopDetail::not_started(),
-                "none",
-                0,
-                0,
-            );
-        }
-    };
-    // PT_INTERP: the program interpreter (ld.so) comes from --root, runs first at its own base and starts the program
-    let mut start = image.entry;
-    if let Some(path) = image.interp.clone() {
-        let not_started = |why: String| fail(why, EXIT_LOAD_ERROR, StopDetail::not_started(), "none", 0, 0);
-        let Some(root) = &opts.root else {
-            return not_started(format!(
-                "dynamically linked: its program interpreter {path} must come from --root=DIR, a folder that contains {path}"
-            ));
-        };
-        let bytes = match super::syscalls::read_under_root(root, &path) {
-            Ok(b) => b,
-            Err(e) => {
-                return not_started(format!(
-                    "cannot read the program interpreter {path} under --root={}: {e}",
-                    root.display()
-                ));
-            }
-        };
-        match elf::load_at(&bytes, &mut mmu, layout.interp_base, &layout) {
-            Ok(ld) => {
-                image.at_base = ld.base;
-                start = ld.entry;
-            }
-            Err(e) => return not_started(format!("cannot load the program interpreter {path}: {e}")),
-        }
-    }
     let execfn = argv.first().map(String::as_str).unwrap_or("a.out");
-    let at_random = elf::at_random_bytes(opts.deterministic);
-    let (sp, auxv_bytes) =
-        match elf::build_stack_with_auxv(&mut mmu, &layout, &image, argv, &opts.envp, execfn, at_random) {
-            Ok(res) => res,
-            Err(e) => {
-                return fail(
-                    format!("cannot build process stack: {e}"),
-                    EXIT_LOAD_ERROR,
-                    StopDetail::not_started(),
-                    "none",
-                    0,
-                    0,
-                );
-            }
-        };
-    if elf::executable_stack(elf_bytes) {
-        let stack = layout.stack_size as usize;
-        mmu.protect_range(layout.stack_bottom(), stack, crate::mmu::Permission::READ_WRITE_EXECUTE);
-    }
+    let loaded = match load_program(
+        elf_bytes,
+        argv,
+        &opts.envp,
+        execfn,
+        opts.root.as_deref(),
+        opts.deterministic,
+    ) {
+        Ok(loaded) => loaded,
+        Err(e) => return fail(e.to_string(), EXIT_LOAD_ERROR, StopDetail::not_started(), "none", 0, 0),
+    };
+    let LoadedProgram {
+        mut mmu,
+        mut image,
+        start,
+        sp,
+        auxv: auxv_bytes,
+    } = loaded;
     let mut engine = CpuEngine::new(opts.tier);
     let engine_name = engine.name();
     let mut cpu = Cpu::new();
@@ -932,10 +1056,20 @@ fn run_traced(
     });
     // While a trace records, the engine runs one instruction at a time; the thread quantum still counts whole slices.
     let mut quantum_used = 0usize;
+    // The task whose code is in the engines' caches (each task has its own address space).
+    let mut running = 0usize;
     // Every stop breaks out with its report, so the engine counters are read in one place.
     let mut report = loop {
         // the main process's exit ends the run; a forked child's does not
         let is_main = tasks.current == 0;
+        // The engines cache decoded and compiled code by pc alone, but each task has its own address
+        // space: after an exec the child and its parent share pcs with different code. Never let one
+        // task's cached code run in another.
+        if tasks.current != running {
+            running = tasks.current;
+            cpu.jit.invalidate_all();
+            engine.flush_after_exec();
+        }
         let task = tasks.current();
         if insns >= opts.max_instructions {
             break fail(
@@ -1028,10 +1162,40 @@ fn run_traced(
                     SvcAction::Continue => continue,
                     SvcAction::Forked(spec) => {
                         // a failed fork returns its errno to the parent, which keeps running
-                        if let Err(e) = tasks.fork_current(&mut cpu, spec) {
-                            cpu.regs.write_x(0, e as u64);
+                        match tasks.fork_current(&mut cpu, spec) {
+                            Err(e) => cpu.regs.write_x(0, e as u64),
+                            // CLONE_VFORK (vfork, posix_spawn): the parent sleeps until the child execs or exits
+                            Ok(pid) if spec.is_vfork() => {
+                                let step = tasks.block_on_vfork(pid, &mut cpu);
+                                if matches!(step, Step::Deadlock(_)) && !tasks.switch_to_runnable(&mut cpu) {
+                                    // the new child is runnable, so this cannot happen; never spin silently
+                                    break fail(
+                                        "deadlock: the vfork parent is blocked and no task can run".into(),
+                                        EXIT_BUDGET,
+                                        StopDetail::at("budget_exhausted", &cpu, cpu.regs.pc),
+                                        engine_name,
+                                        insns,
+                                        syscalls,
+                                    );
+                                }
+                            }
+                            Ok(_) => {}
                         }
                         continue;
+                    }
+                    SvcAction::Exec(spec) => {
+                        // a failed exec returns its errno and the old image keeps running, as on Linux
+                        match exec_task(task, &mut cpu, &mut engine, spec, opts, &mut image) {
+                            Ok(()) => {
+                                // a vfork child that execs releases its sleeping parent, as on Linux
+                                tasks.wake_vfork_parent();
+                                continue;
+                            }
+                            Err(errno) => {
+                                cpu.regs.write_x(0, errno as u64);
+                                continue;
+                            }
+                        }
                     }
                     SvcAction::Blocked { pc, why } => {
                         if tasks.switch_to_runnable(&mut cpu) {
@@ -1598,5 +1762,110 @@ mod fork_tests {
             Outcome::Return(2)
         );
         assert_eq!(parent.mmu.read_u32(0x10_000).unwrap(), 42 << 8);
+    }
+
+    fn fork_table(flags: u64) -> (TaskTable, Cpu) {
+        let mut mmu = Memory::new();
+        mmu.map_range(0x10_000, 0x1000, Permission::READ_WRITE);
+        let mut cpu = Cpu::new();
+        cpu.regs.pc = 0x4000;
+        let mut tasks = TaskTable::new(Task {
+            mmu,
+            proc: Process::new(0x10_000),
+            threads: Threads::new(1),
+        });
+        let spec = ForkSpec {
+            flags,
+            stack: 0,
+            ptid: 0,
+            tls: 0,
+            // mapped, for the CLONE_CHILD_SETTID|CLONE_CHILD_CLEARTID glibc fork flags
+            ctid: 0x10_800,
+        };
+        assert_eq!(tasks.fork_current(&mut cpu, spec), Ok(2));
+        assert!(tasks.switch_to_runnable(&mut cpu), "the child runs");
+        (tasks, cpu)
+    }
+
+    /// A child's exit queues the clone exit signal on the parent; with the default
+    /// disposition it is dropped at the next boundary and `wait4` still reaps the child.
+    #[test]
+    fn child_exit_queues_sigchld_and_the_default_drops_it_but_wait4_reaps() {
+        use super::super::syscalls::SYS_WAIT4;
+        let (mut tasks, mut cpu) = fork_table(0x11);
+        assert_eq!(tasks.exit_current(42), 2);
+        assert!(tasks.enter_runnable(&mut cpu));
+        let parent = &mut tasks.tasks[0];
+        assert_eq!(
+            parent.proc.pending_set(),
+            1 << 16,
+            "SIGCHLD is queued on the parent at child exit"
+        );
+        let mut sink = Sink;
+        assert_eq!(
+            parent.proc.dispatch(
+                SYS_WAIT4,
+                [-1i64 as u64, 0x10_000, 0, 0, 0, 0],
+                &mut parent.mmu,
+                &mut sink
+            ),
+            Outcome::Return(2)
+        );
+        assert_eq!(parent.mmu.read_u32(0x10_000).unwrap(), 42 << 8);
+        // the raised-handler boundary drops the default-ignore SIGCHLD
+        assert_eq!(parent.proc.deliver_pending(), None);
+        assert_eq!(parent.proc.pending_set(), 0);
+    }
+
+    /// `SIGCHLD` set to `SIG_IGN` is dropped the same way, and `wait4` still reaps.
+    #[test]
+    fn ignored_sigchld_is_dropped_and_wait4_still_reaps() {
+        use super::super::syscalls::SYS_WAIT4;
+        let (mut tasks, mut cpu) = fork_table(0x11);
+        // SIG_IGN (handler == 1) for SIGCHLD in the parent, set before the child exits
+        tasks.tasks[0].proc.sigactions[17][0] = 1;
+        assert_eq!(tasks.exit_current(9), 2);
+        assert!(tasks.enter_runnable(&mut cpu));
+        let parent = &mut tasks.tasks[0];
+        let mut sink = Sink;
+        assert_eq!(
+            parent.proc.dispatch(
+                SYS_WAIT4,
+                [-1i64 as u64, 0x10_000, 0, 0, 0, 0],
+                &mut parent.mmu,
+                &mut sink
+            ),
+            Outcome::Return(2)
+        );
+        assert_eq!(parent.mmu.read_u32(0x10_000).unwrap(), 9 << 8);
+        assert_eq!(parent.proc.deliver_pending(), None);
+        assert_eq!(parent.proc.pending_set(), 0, "the ignored SIGCHLD was dropped");
+    }
+
+    /// A forked child inherits no pending signals, so a `SIGCHLD` queued on the
+    /// parent is not delivered again in the child.
+    #[test]
+    fn forked_child_does_not_inherit_a_pending_sigchld() {
+        let mut proc = Process::new(0x10_000);
+        proc.queue_child_exit_signal(SIGCHLD, 9, 3);
+        assert_eq!(proc.pending_set(), 1 << 16);
+        let child = proc.forked(2);
+        assert_eq!(child.pending_set(), 0);
+        assert_eq!(proc.pending_set(), 1 << 16, "the parent keeps its pending signal");
+    }
+
+    /// The clone low byte chooses the queued signal: glibc fork's `SIGCHLD`, another
+    /// signal, or nothing for a 0 byte.
+    #[test]
+    fn clone_exit_signal_byte_is_honoured_on_child_exit() {
+        for (flags, pending) in [(0x120_0011u64, 1u64 << 16), (10, 1 << 9), (0, 0)] {
+            let (mut tasks, _cpu) = fork_table(flags);
+            assert_eq!(tasks.exit_current(42), 2, "flags {flags:#x}");
+            assert_eq!(
+                tasks.tasks[0].proc.pending_set(),
+                pending,
+                "flags {flags:#x} queue the low byte"
+            );
+        }
     }
 }

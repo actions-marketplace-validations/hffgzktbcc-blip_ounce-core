@@ -77,11 +77,12 @@ impl MemoryBus for MmuBus<'_> {
 
     fn query_page(&mut self, page_num: u64) -> Option<PageMapping<'_>> {
         let page = self.mmu.direct_page(page_num)?;
+        let (read, write, holds_code) = (page.perm.read, page.perm.write, page.holds_code);
         Some(PageMapping {
-            data: page.data.as_mut(),
-            read: page.perm.read,
-            write: page.perm.write,
-            holds_code: page.holds_code,
+            data: page.data_mut(),
+            read,
+            write,
+            holds_code,
         })
     }
 }
@@ -1661,6 +1662,14 @@ impl Tier4JitEngine {
         if let Some(rec) = self.rec.as_mut() {
             rec.flush_tlb();
         }
+    }
+
+    /// Frees every translation: the guest's code changed under the engine (an `execve` replaced
+    /// the address space), so nothing compiled for the old image may run.
+    pub fn flush_all(&mut self) {
+        self.flush_translations();
+        self.tier3.flush_all();
+        self.seen_code_gen = 0;
     }
 
     pub fn sync_code_writes(&mut self, mmu: &Memory) {
