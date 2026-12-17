@@ -155,7 +155,9 @@ pub const SYS_SCHED_YIELD: u64 = 124;
 pub const SYS_RT_SIGACTION: u64 = 134;
 pub const SYS_RT_SIGPROCMASK: u64 = 135;
 pub const SYS_RT_SIGPENDING: u64 = 136;
+pub const SYS_SETPGID: u64 = 154;
 pub const SYS_GETPGID: u64 = 155;
+pub const SYS_SETSID: u64 = 157;
 pub const SYS_UNAME: u64 = 160;
 pub const SYS_UMASK: u64 = 166;
 pub const SYS_EPOLL_CREATE1: u64 = 20;
@@ -171,6 +173,9 @@ pub const SYS_SETITIMER: u64 = 103;
 pub const SYS_CLOCK_NANOSLEEP: u64 = 115;
 pub const SYS_GETPID: u64 = 172;
 pub const SYS_GETPPID: u64 = 173;
+/// `prctl` options that act on the process (the thread table keeps the per-thread ones).
+pub const PR_SET_CHILD_SUBREAPER: u64 = 36;
+pub const PR_GET_CHILD_SUBREAPER: u64 = 37;
 pub const SYS_GETUID: u64 = 174;
 pub const SYS_GETEUID: u64 = 175;
 pub const SYS_GETGID: u64 = 176;
@@ -776,6 +781,13 @@ pub struct Process {
     pub pid: u32,
     /// The parent process's id (`getppid`); 0 for the first process, as on Linux.
     pub ppid: u32,
+    /// `prctl(PR_SET_CHILD_SUBREAPER)`: this process adopts the orphans of its descendants instead of
+    /// init. Per process; a forked child starts with it off, `execve` keeps it, as on Linux.
+    pub child_subreaper: bool,
+    /// The process group id (`getpgid`): the process's own pid at first; a forked child starts in its parent's group.
+    pgid: u32,
+    /// The session id (`getsid`): the process's own pid at first; a forked child starts in its parent's session.
+    sid: u32,
     /// Children made with fork: `wait4` reports an exited one and forgets it. The child's own copy is empty.
     children: Vec<Child>,
     pub brk_start: u64,
@@ -1030,6 +1042,9 @@ impl Process {
         Self {
             pid: PID as u32,
             ppid: 0,
+            child_subreaper: false,
+            pgid: PID as u32,
+            sid: PID as u32,
             children: Vec::new(),
             brk_start,
             brk_cur: brk_start,
@@ -1942,17 +1957,65 @@ impl Process {
         }
     }
 
+    /// `setsid()`: the caller becomes the leader of a new session and of a new process group, both named by its
+    /// pid, which is the result. A process that already leads a group (`pgid == pid`) gets `EPERM`, as on Linux.
+    fn sys_setsid(&mut self) -> i64 {
+        if self.pgid == self.pid {
+            return -EPERM;
+        }
+        self.pgid = self.pid;
+        self.sid = self.pid;
+        i64::from(self.pid)
+    }
+
+    /// `setpgid(pid, pgid)` for the caller (`pid` 0 or its own pid); `pgid` 0 means the caller's pid. A session
+    /// leader gets `EPERM`, a negative `pgid` `EINVAL`. Joining a group is only modelled for the caller's own
+    /// group and its own pid (a new group): another group needs the task table, and so does a child as the
+    /// target (what a shell does after `fork`); those stop the run as unimplemented. A pid that is neither the
+    /// caller nor its child is `ESRCH`.
+    fn sys_setpgid(&mut self, pid: u64, pgid: u64) -> Outcome {
+        let (pid, pgid) = (pid as i32, pgid as i32);
+        if pgid < 0 {
+            return Outcome::Return(-EINVAL);
+        }
+        if pid < 0 {
+            return Outcome::Return(-ESRCH);
+        }
+        if pid != 0 && pid != self.pid as i32 {
+            if self.children.iter().any(|c| c.pid as i32 == pid) {
+                return Outcome::Unimplemented(format!(
+                    "setpgid of a child process (pid {pid}): another process's group is not modelled"
+                ));
+            }
+            return Outcome::Return(-ESRCH);
+        }
+        let target = if pgid == 0 { self.pid } else { pgid as u32 };
+        if self.sid == self.pid {
+            return Outcome::Return(-EPERM);
+        }
+        if target == self.pid || target == self.pgid {
+            self.pgid = target;
+            return Outcome::Return(0);
+        }
+        Outcome::Unimplemented(format!(
+            "setpgid into process group {target}: joining another process's group is not modelled"
+        ))
+    }
+
     /// The process state of a child made by fork: its own descriptor table (with its own close-on-exec
     /// flags) over the same open file descriptions, working directory and signal handlers under a new
     /// `pid`, whose parent is this process. The child starts with no children of its own (the parent's
     /// list would otherwise make it wait for its siblings) and, as on Linux, no pending signals (the
-    /// parent's queued `SIGCHLD` must not be delivered again in the child).
+    /// parent's queued `SIGCHLD` must not be delivered again in the child) and no interval timer (an
+    /// `alarm`/`setitimer` the parent armed fires in the parent only; `execve` keeps it, see `exec_reset`).
     pub fn forked(&self, pid: u32) -> Self {
         let mut child = self.clone();
         child.ppid = self.pid;
         child.pid = pid;
+        child.child_subreaper = false;
         child.children.clear();
         child.signals.clear();
+        child.itimer = None;
         let inherited: Vec<u64> = child.files.values().map(|f| f.desc).collect();
         for desc in inherited {
             child.ref_desc(desc);
@@ -1963,7 +2026,8 @@ impl Process {
     /// The process state after a successful `execve`: the address-space bookkeeping starts over at
     /// `brk_start`, descriptors with `O_CLOEXEC` close, caught signal handlers go back to default and
     /// pending signals are dropped. The pid, ppid, children, working directory, `--root`, signal mask,
-    /// remaining files and the scratch file system stay, as on Linux.
+    /// remaining files, the scratch file system and an armed interval timer (`alarm`/`setitimer`) stay,
+    /// as on Linux.
     pub(super) fn exec_reset(&mut self, brk_start: u64, execfn: &str, image: &[u8], auxv: Vec<u8>) {
         let cloexec: Vec<u32> = self
             .files
@@ -2019,12 +2083,13 @@ impl Process {
         self.children.iter().find(|c| c.pid == pid).map(|c| c.exit_signal)
     }
 
-    /// Moves every child record (a running child or an unreaped exit) to `init`, as Linux's
-    /// `reparent_leader` does when a process dies: the exit signal becomes `SIGCHLD` whatever the
-    /// `clone` asked for, so an orphan cannot kill init with it, and init is sent one for a child
-    /// that has already exited. Returns whether an exited child was among them, so a `wait4`
-    /// blocked in init can be woken.
-    pub(super) fn reparent_children_to(&mut self, init: &mut Process) -> bool {
+    /// Moves every child record (a running child or an unreaped exit) to `reaper` (init, or the
+    /// nearest ancestor that is a child subreaper), as Linux's `reparent_leader` does when a
+    /// process dies: the exit signal becomes `SIGCHLD` whatever the `clone` asked for, so an orphan
+    /// cannot kill the reaper with it, and the reaper is sent one for a child that has already
+    /// exited. Returns whether an exited child was among them, so a `wait4` blocked in the reaper
+    /// can be woken.
+    pub(super) fn reparent_children_to(&mut self, reaper: &mut Process) -> bool {
         let mut adopted_zombie = false;
         for mut child in self.children.drain(..) {
             child.exit_signal = super::signals::SIGCHLD;
@@ -2034,11 +2099,59 @@ impl Process {
                     0 => (CLD_EXITED, raw >> 8),
                     sig => (CLD_KILLED, sig),
                 };
-                init.queue_child_exit_signal(child.exit_signal, child.pid, status, code);
+                // Linux's `reparent_leader` calls `do_notify_parent` too: the new parent (init
+                // or the nearest subreaper) ignoring `SIGCHLD` (or with `SA_NOCLDWAIT`) reaps
+                // the adopted zombie on the spot
+                let (autoreap, send_signal) = reaper.child_autoreap(child.exit_signal);
+                if send_signal {
+                    reaper.queue_child_exit_signal(child.exit_signal, child.pid, status, code);
+                }
+                if autoreap {
+                    continue;
+                }
             }
-            init.children.push(child);
+            reaper.children.push(child);
         }
         adopted_zombie
+    }
+
+    /// `prctl(PR_SET_CHILD_SUBREAPER, flag)` and `prctl(PR_GET_CHILD_SUBREAPER, &int)`: a
+    /// subreaper adopts the orphans of its descendants (see `TaskTable::remove_task`) instead of
+    /// init. Any other `prctl` option is the thread table's.
+    fn sys_prctl_subreaper(&mut self, option: u64, arg: u64, mmu: &mut Memory) -> i64 {
+        match option {
+            PR_SET_CHILD_SUBREAPER => {
+                self.child_subreaper = arg != 0;
+                0
+            }
+            PR_GET_CHILD_SUBREAPER => match mmu.write_u32(arg, u32::from(self.child_subreaper)) {
+                Ok(()) => 0,
+                Err(_) => -EFAULT,
+            },
+            _ => -EINVAL,
+        }
+    }
+
+    /// Whether a child that exits with clone exit signal `exit_signal` is reaped by the kernel at once,
+    /// and whether its exit signal is dropped. Linux's `do_notify_parent`: for `SIGCHLD`, a `SIG_IGN`
+    /// disposition or `SA_NOCLDWAIT` auto-reaps the child (no zombie, `wait4` later reports `ECHILD`),
+    /// and `SIG_IGN` also sends no signal; `SA_NOCLDWAIT` alone still sends it. Returns
+    /// `(autoreap, send_signal)`.
+    pub(super) fn child_autoreap(&self, exit_signal: u64) -> (bool, bool) {
+        const SA_NOCLDWAIT: u64 = 2;
+        if exit_signal != super::signals::SIGCHLD {
+            return (false, true);
+        }
+        let action = &self.sigactions[exit_signal as usize];
+        let handler = u64::from_le_bytes(action[0..8].try_into().unwrap());
+        let flags = u64::from_le_bytes(action[8..16].try_into().unwrap());
+        let ignored = handler == 1;
+        (ignored || flags & SA_NOCLDWAIT != 0, !ignored)
+    }
+
+    /// Forgets the child `pid` without a status to report: an auto-reaped exit (see `child_autoreap`).
+    pub(super) fn discard_child(&mut self, pid: u32) {
+        self.children.retain(|c| c.pid != pid);
     }
 
     /// The child `pid` exited with `status`, the raw Linux wait status a normal exit's `code << 8`
@@ -2074,9 +2187,10 @@ impl Process {
         })
     }
 
-    /// `execve`/`execveat` of a plain path: reads the program's arguments and image and hands them to the
-    /// runner, which does the loading. `execveat` flags other than 0 (`AT_EMPTY_PATH`, `AT_SYMLINK_NOFOLLOW`)
-    /// are not supported.
+    /// `execve`/`execveat` of a plain path: reads the program's arguments and image (the interpreter's, for a
+    /// `#!` script) and hands them to the runner, which does the loading. `execveat` accepts `AT_EMPTY_PATH`
+    /// (an empty path runs the file `dirfd` refers to, as `fexecve` does); `AT_SYMLINK_NOFOLLOW` is not
+    /// supported (`EOPNOTSUPP`) and any other flag bit is `EINVAL`.
     fn sys_exec(
         &mut self,
         path_ptr: u64,
@@ -2086,20 +2200,38 @@ impl Process {
         flags: u64,
         mmu: &Memory,
     ) -> Outcome {
-        if flags != 0 {
+        if flags & !(AT_EMPTY_PATH | AT_SYMLINK_NOFOLLOW as u64) != 0 {
+            return Outcome::Return(-EINVAL);
+        }
+        if flags & AT_SYMLINK_NOFOLLOW as u64 != 0 {
             return Outcome::Return(-EOPNOTSUPP);
         }
         let path = match read_path(path_ptr, mmu) {
-            Ok(p) if p.is_empty() => return Outcome::Return(-ENOENT),
+            Ok(p) if p.is_empty() && flags & AT_EMPTY_PATH == 0 => return Outcome::Return(-ENOENT),
             Ok(p) => p,
             Err(e) => return Outcome::Return(e),
         };
-        let norm = match self
-            .resolve(dirfd, &path)
-            .and_then(|n| self.resolve_scratch_links(&n, true))
-        {
-            Ok(n) => n,
-            Err(e) => return Outcome::Return(e),
+        // `fexecve`: an empty path with AT_EMPTY_PATH runs the file `dirfd` refers to. Linux names it
+        // `/dev/fd/N`; a script reached that way cannot be re-opened by its interpreter once the
+        // descriptor closes on exec, so it is ENOENT.
+        let (norm, path, image) = if path.is_empty() {
+            let (norm, image, cloexec) = match self.exec_image_of_fd(dirfd) {
+                Ok(v) => v,
+                Err(e) => return Outcome::Return(e),
+            };
+            if cloexec && image.starts_with(b"#!") {
+                return Outcome::Return(-ENOENT);
+            }
+            (norm, format!("/dev/fd/{dirfd}"), Some(image))
+        } else {
+            let norm = match self
+                .resolve(dirfd, &path)
+                .and_then(|n| self.resolve_scratch_links(&n, true))
+            {
+                Ok(n) => n,
+                Err(e) => return Outcome::Return(e),
+            };
+            (norm, path, None)
         };
         let argv = match read_string_vec(argv_ptr, mmu) {
             Ok(v) => v,
@@ -2109,8 +2241,15 @@ impl Process {
             Ok(v) => v,
             Err(e) => return Outcome::Return(e),
         };
-        match self.read_executable(&norm) {
-            Ok(image) => Outcome::Exec(ExecSpec {
+        let image = match image {
+            Some(image) => image,
+            None => match self.read_executable(&norm) {
+                Ok(image) => image,
+                Err(e) => return Outcome::Return(e),
+            },
+        };
+        match self.follow_shebangs(norm, &path, argv, image) {
+            Ok((norm, argv, image)) => Outcome::Exec(ExecSpec {
                 path: norm,
                 argv,
                 envp,
@@ -2120,8 +2259,82 @@ impl Process {
         }
     }
 
+    /// The file descriptor `fd` as an exec target: its guest path (the scratch dentry that names the
+    /// inode, else `/dev/fd/N`), its bytes, and whether it closes on exec. Only a regular file with
+    /// execute permission or the running program's own image can be run; anything else (a pipe, a
+    /// directory, `AT_FDCWD`, a file without the caller's execute bit) is `EACCES`, as `do_open_execat`
+    /// checks `MAY_EXEC` for `AT_EMPTY_PATH` too.
+    fn exec_image_of_fd(&self, fd: i64) -> Result<(String, Vec<u8>, bool), i64> {
+        if fd == AT_FDCWD {
+            return Err(-EACCES);
+        }
+        let fd = u32::try_from(fd).map_err(|_| -EBADF)?;
+        let cloexec = self.files.get(&fd).map(|f| f.cloexec).ok_or(-EBADF)?;
+        let file = self.file_of(fd).ok_or(-EBADF)?;
+        let fallback = format!("/dev/fd/{fd}");
+        match file.kind {
+            FileKind::Exe => {
+                let image = self.exe_image.as_ref().ok_or(-ENOENT)?;
+                Ok((fallback, image.to_vec(), cloexec))
+            }
+            FileKind::Inode(ino) => {
+                let inodes = self.inodes();
+                match inodes.get(&ino) {
+                    Some(Inode {
+                        kind: InodeKind::Regular(data) | InodeKind::HostFile(data),
+                        mode,
+                        ..
+                    }) if mode & 0o100 != 0 => {
+                        let name = self
+                            .dentries()
+                            .iter()
+                            .find(|(_, i)| **i == ino)
+                            .map_or(fallback, |(n, _)| n.clone());
+                        Ok((name, data.clone(), cloexec))
+                    }
+                    _ => Err(-EACCES),
+                }
+            }
+            _ => Err(-EACCES),
+        }
+    }
+
+    /// Linux's `binfmt_script`: a file that starts with `#!` is not run itself, its interpreter is, with
+    /// `argv` rebuilt as `[interpreter, optional-argument, script path as given, argv[1..]]`. An interpreter
+    /// that is itself a script is followed in turn; the sixth nested script is `ELOOP`. A missing interpreter
+    /// is `ENOENT`, a first line that is empty or has no newline within 256 bytes is `ENOEXEC`.
+    fn follow_shebangs(
+        &self,
+        mut norm: String,
+        given: &str,
+        mut argv: Vec<String>,
+        mut image: Vec<u8>,
+    ) -> Result<(String, Vec<String>, Vec<u8>), i64> {
+        let mut script = given.to_string();
+        for _ in 0..=MAX_SCRIPT_DEPTH {
+            if !image.starts_with(b"#!") {
+                return Ok((norm, argv, image));
+            }
+            let (interp, arg) = parse_shebang(&image)?;
+            let mut rebuilt = vec![interp.clone()];
+            rebuilt.extend(arg);
+            rebuilt.push(script);
+            rebuilt.extend(argv.into_iter().skip(1));
+            argv = rebuilt;
+            norm = self
+                .resolve(AT_FDCWD, &interp)
+                .and_then(|n| self.resolve_scratch_links(&n, true))?;
+            image = self.read_executable(&norm)?;
+            script = interp;
+        }
+        Err(-ELOOP)
+    }
+
     /// The bytes of the file `norm` names, as `exec` would read them: a scratch inode from memory, anything
-    /// else from under `--root`. A directory is `EACCES`, as on Linux.
+    /// else from under `--root`. A directory is `EACCES`, as on Linux, and so is a regular file without the
+    /// caller's execute permission: Linux's `do_open_execat` checks `MAY_EXEC` before it reads the image. The
+    /// guest is the owner of every file it sees (`stat` reports uid 1000, the caller's), so the owner's
+    /// execute bit decides, as in `inode_permission`.
     fn read_executable(&self, norm: &str) -> Result<Vec<u8>, i64> {
         if self.is_allowed_path(norm) {
             if norm == "/tmp" || norm == "/var/tmp" {
@@ -2130,8 +2343,13 @@ impl Process {
             let Some(&ino) = self.dentries().get(norm) else {
                 return Err(-ENOENT);
             };
-            return match self.inodes().get(&ino).map(|i| &i.kind) {
-                Some(InodeKind::Regular(data)) => Ok(data.clone()),
+            let inodes = self.inodes();
+            return match inodes.get(&ino) {
+                Some(Inode {
+                    kind: InodeKind::Regular(data),
+                    mode,
+                    ..
+                }) if mode & 0o100 != 0 => Ok(data.clone()),
                 _ => Err(-EACCES),
             };
         }
@@ -2141,6 +2359,14 @@ impl Process {
         };
         if !meta.is_file() {
             return Err(-EACCES);
+        }
+        // A host without POSIX permission bits (Windows) has no execute permission to check;
+        // `host_perm`'s fallback has no execute bit, so only Unix can enforce it.
+        #[cfg(unix)]
+        {
+            if host_perm(&meta, 0o444) & 0o100 == 0 {
+                return Err(-EACCES);
+            }
         }
         if meta.len() > MAX_HOST_FILE {
             return Err(-EFBIG);
@@ -2548,13 +2774,19 @@ impl Process {
             SYS_SETITIMER => return self.sys_setitimer(a[0], a[1], a[2], mmu),
             SYS_GETPID | SYS_GETTID => i64::from(self.pid),
             SYS_GETPPID => i64::from(self.ppid),
+            super::threads::SYS_PRCTL if matches!(a[0], PR_SET_CHILD_SUBREAPER | PR_GET_CHILD_SUBREAPER) => {
+                self.sys_prctl_subreaper(a[0], a[1], mmu)
+            }
             SYS_GETPGID => {
-                if a[0] == 0 || a[0] == u64::from(self.pid) {
-                    i64::from(self.pid)
+                // another guest process's group needs the task table, which this layer cannot see: ESRCH
+                if a[0] as i32 == 0 || a[0] as i32 == self.pid as i32 {
+                    i64::from(self.pgid)
                 } else {
                     -ESRCH
                 }
             }
+            SYS_SETPGID => return self.sys_setpgid(a[0], a[1]),
+            SYS_SETSID => self.sys_setsid(),
             SYS_SYSINFO => self.sys_sysinfo(a[0], mmu),
             // scheduler, priority and identity queries; pid arguments are `pid_t` (the low 32 bits, signed)
             120 => match sched_target(a[0]) {
@@ -2589,8 +2821,8 @@ impl Process {
             }
             153 => self.sys_times(a[0], mmu),
             156 => match a[0] as i32 {
-                0 => i64::from(self.pid),
-                p if i64::from(p) == i64::from(self.pid) => i64::from(self.pid),
+                0 => i64::from(self.sid),
+                p if i64::from(p) == i64::from(self.pid) => i64::from(self.sid),
                 _ => -ESRCH,
             },
             SYS_GETUID | SYS_GETEUID => UID as i64,
@@ -7596,7 +7828,10 @@ pub fn syscall_name(nr: u64) -> Option<&'static str> {
         148 => "getresuid",
         149 => "setresgid",
         150 => "getresgid",
+        154 => "setpgid",
         155 => "getpgid",
+        156 => "getsid",
+        157 => "setsid",
         158 => "getgroups",
         160 => "uname",
         163 => "getrlimit",
@@ -7710,6 +7945,35 @@ fn read_path(ptr: u64, mmu: &Memory) -> Result<String, i64> {
         bytes.push(b[0]);
     }
     Err(-ENAMETOOLONG)
+}
+
+/// The most `#!` scripts one `execve` follows (Linux's `binfmt` recursion limit): an interpreter that is
+/// itself a script counts, and the next one is `ELOOP`.
+const MAX_SCRIPT_DEPTH: usize = 5;
+
+/// Reads the first line of a `#!` file the way Linux's `binfmt_script` does: the first 256 bytes must hold
+/// the newline (a shorter file ends the line at its end), blanks around the line are dropped, the
+/// interpreter is the first word and everything after it is one optional argument. An empty interpreter,
+/// a line that does not fit and non-UTF-8 text are `ENOEXEC`.
+pub(super) fn parse_shebang(image: &[u8]) -> Result<(String, Option<String>), i64> {
+    const LINE_MAX: usize = 256;
+    let window = &image[..image.len().min(LINE_MAX)];
+    let end = match window.iter().position(|&b| b == b'\n') {
+        Some(i) => i,
+        None if image.len() > LINE_MAX => return Err(-ENOEXEC),
+        None => window.len(),
+    };
+    let line = std::str::from_utf8(&window[2..end]).map_err(|_| -ENOEXEC)?;
+    let blank = |c: char| c == ' ' || c == '\t';
+    let line = line.trim_matches(blank);
+    let (interp, rest) = match line.find(blank) {
+        Some(i) => (&line[..i], line[i..].trim_start_matches(blank)),
+        None => (line, ""),
+    };
+    if interp.is_empty() {
+        return Err(-ENOEXEC);
+    }
+    Ok((interp.to_string(), (!rest.is_empty()).then(|| rest.to_string())))
 }
 
 /// The NUL-terminated strings an `argv`/`envp` vector points at; a NULL vector is empty, as on Linux. Bounded
