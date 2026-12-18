@@ -1123,6 +1123,231 @@ fn fork_style_clone_asks_the_runner_for_a_child_and_clone3_stays_enosys() {
     );
 }
 
+#[test]
+fn pidfd_open_returns_pidfdopen_outcome_for_nonexistent_pid() {
+    use super::syscalls::{Outcome, Process, SYS_PIDFD_OPEN};
+    use crate::mmu::{Memory, Permission};
+    let mut proc = Process::new(0x1000);
+    let mut mem = Memory::new();
+    mem.map_range(0x1000, 0x1000, Permission::READ_WRITE);
+    let mut out = Capture::default();
+    // PID 999 doesn't exist - the Process layer returns PidFdOpen, runner resolves to ESRCH
+    assert_eq!(
+        proc.dispatch(SYS_PIDFD_OPEN, [999, 0, 0, 0, 0, 0], &mut mem, &mut out),
+        Outcome::PidFdOpen { pid: 999, flags: 0 }
+    );
+}
+
+/// `pidfd_open`'s descriptor is `O_RDWR`, non-blocking only with `PIDFD_NONBLOCK`, and
+/// close-on-exec, as Linux opens it; `write` is `EINVAL`, not `EBADF`.
+#[test]
+fn pidfd_descriptor_is_rdwr_nonblocking_on_request_and_cloexec() {
+    use super::syscalls::{Outcome, PIDFD_NONBLOCK, Process, SYS_FCNTL, SYS_WRITE};
+    use crate::mmu::Memory;
+    const F_GETFD: u64 = 1;
+    const F_GETFL: u64 = 3;
+    let mut proc = Process::new(0x1000);
+    let mut mem = Memory::new();
+    mem.map_range(0x1000, 0x1000, crate::mmu::Permission::READ_WRITE);
+    let mut out = Capture::default();
+    let fd = proc.alloc_pidfd(77, 0).unwrap();
+    assert_eq!(
+        proc.dispatch(SYS_FCNTL, [fd.into(), F_GETFL, 0, 0, 0, 0], &mut mem, &mut out),
+        Outcome::Return(0x2),
+        "O_RDWR"
+    );
+    assert_eq!(
+        proc.dispatch(SYS_FCNTL, [fd.into(), F_GETFD, 0, 0, 0, 0], &mut mem, &mut out),
+        Outcome::Return(1),
+        "FD_CLOEXEC"
+    );
+    assert_eq!(
+        proc.dispatch(SYS_WRITE, [fd.into(), 0x1000, 1, 0, 0, 0], &mut mem, &mut out),
+        Outcome::Return(-22),
+        "write on a pidfd is EINVAL"
+    );
+    let fd = proc.alloc_pidfd(77, PIDFD_NONBLOCK).unwrap();
+    assert_eq!(
+        proc.dispatch(SYS_FCNTL, [fd.into(), F_GETFL, 0, 0, 0, 0], &mut mem, &mut out),
+        Outcome::Return(0x802),
+        "O_RDWR | O_NONBLOCK"
+    );
+}
+
+/// A pidfd's poll bits belong to its target, not to the holder's child list: a target that was
+/// never the poller's child still reports its exit, and the readiness Linux keeps after a reap
+/// (`POLLIN`, then `POLLIN|POLLHUP`) survives in the shared file state.
+#[test]
+fn pidfd_poll_reports_a_non_child_target_and_survives_its_reaping() {
+    use super::syscalls::{Outcome, Process, SYS_PPOLL};
+    use crate::mmu::{Memory, Permission};
+    fn poll_once(proc: &mut Process, mem: &mut Memory, out: &mut Capture) -> (i64, i16) {
+        let r = proc.dispatch(SYS_PPOLL, [0x1000, 1, 0, 0, 0, 0], mem, out);
+        let Outcome::Return(n) = r else { panic!("ppoll: {r:?}") };
+        let mut rev = [0u8; 2];
+        mem.read_bytes(0x1006, &mut rev).unwrap();
+        (n, i16::from_le_bytes(rev))
+    }
+    let mut proc = Process::new(0x10_0000);
+    let mut mem = Memory::new();
+    mem.map_range(0x1000, 0x1000, Permission::READ_WRITE);
+    let mut out = Capture::default();
+    let fd = proc.alloc_pidfd(77, 0).unwrap();
+    mem.write_bytes(0x1000, &(fd as i32).to_le_bytes()).unwrap();
+    mem.write_bytes(0x1004, &1i16.to_le_bytes()).unwrap(); // POLLIN
+    assert_eq!(
+        poll_once(&mut proc, &mut mem, &mut out),
+        (0, 0),
+        "a live target is not ready"
+    );
+    proc.note_pid_exit(77, false);
+    assert_eq!(
+        poll_once(&mut proc, &mut mem, &mut out),
+        (1, 0x0001),
+        "an exited target is POLLIN"
+    );
+    proc.note_pid_exit(77, true);
+    assert_eq!(
+        poll_once(&mut proc, &mut mem, &mut out),
+        (1, 0x0011),
+        "a reaped target keeps POLLIN and adds POLLHUP"
+    );
+}
+
+/// `epoll` follows the same pidfd state: nothing while the target runs, `EPOLLIN` once it exits
+/// and `EPOLLIN|EPOLLHUP` once it is reaped.
+#[test]
+fn pidfd_epoll_reports_exit_and_hangup() {
+    use super::syscalls::{Outcome, Process, SYS_EPOLL_CREATE1, SYS_EPOLL_CTL, SYS_EPOLL_PWAIT};
+    use crate::mmu::{Memory, Permission};
+    let mut proc = Process::new(0x10_0000);
+    let mut mem = Memory::new();
+    mem.map_range(0x1000, 0x1000, Permission::READ_WRITE);
+    let mut out = Capture::default();
+    let epfd = match proc.dispatch(SYS_EPOLL_CREATE1, [0; 6], &mut mem, &mut out) {
+        Outcome::Return(fd) => fd,
+        other => panic!("epoll_create1: {other:?}"),
+    };
+    let pidfd = proc.alloc_pidfd(77, 0).unwrap();
+    mem.write_u64(0x1000, 1).unwrap(); // EPOLLIN
+    assert_eq!(
+        proc.dispatch(
+            SYS_EPOLL_CTL,
+            [epfd as u64, 1, pidfd.into(), 0x1000, 0, 0],
+            &mut mem,
+            &mut out
+        ),
+        Outcome::Return(0)
+    );
+    let mut wait = |proc: &mut Process, mem: &mut Memory| {
+        let r = proc.dispatch(SYS_EPOLL_PWAIT, [epfd as u64, 0x1100, 1, 0, 0, 0], mem, &mut out);
+        let Outcome::Return(n) = r else {
+            panic!("epoll_pwait: {r:?}")
+        };
+        (n, if n > 0 { mem.read_u32(0x1100).unwrap() } else { 0 })
+    };
+    assert_eq!(wait(&mut proc, &mut mem), (0, 0), "a live target is not ready");
+    proc.note_pid_exit(77, false);
+    assert_eq!(wait(&mut proc, &mut mem), (1, 1), "EPOLLIN after exit");
+    proc.note_pid_exit(77, true);
+    assert_eq!(wait(&mut proc, &mut mem), (1, 0x11), "EPOLLIN|EPOLLHUP after reap");
+}
+
+/// Real Linux `pidfd_poll` sets both `POLLIN` (0x001) and `POLLRDNORM` (0x040) on exit, and adds
+/// `POLLHUP` (0x010) once reaped; `ppoll` masks `POLLIN | POLLRDNORM` by `events` while always
+/// reporting `POLLHUP`.
+#[test]
+fn pidfd_poll_reports_pollrdnorm_and_masks_by_requested_events() {
+    use super::syscalls::{Outcome, Process, SYS_PPOLL};
+    use crate::mmu::{Memory, Permission};
+    fn poll_with(proc: &mut Process, mem: &mut Memory, out: &mut Capture, fd: u32, events: i16) -> (i64, i16) {
+        mem.write_bytes(0x1000, &(fd as i32).to_le_bytes()).unwrap();
+        mem.write_bytes(0x1004, &events.to_le_bytes()).unwrap();
+        let r = proc.dispatch(SYS_PPOLL, [0x1000, 1, 0, 0, 0, 0], mem, out);
+        let Outcome::Return(n) = r else { panic!("ppoll: {r:?}") };
+        let mut rev = [0u8; 2];
+        mem.read_bytes(0x1006, &mut rev).unwrap();
+        (n, i16::from_le_bytes(rev))
+    }
+    let mut proc = Process::new(0x10_0000);
+    let mut mem = Memory::new();
+    mem.map_range(0x1000, 0x1000, Permission::READ_WRITE);
+    let mut out = Capture::default();
+    let fd = proc.alloc_pidfd(77, 0).unwrap();
+
+    proc.note_pid_exit(77, false);
+    for &(ev, want) in &[
+        (0x001, (1, 0x001)),
+        (0x040, (1, 0x040)),
+        (0x041, (1, 0x041)),
+        (0x000, (0, 0x000)),
+    ] {
+        assert_eq!(
+            poll_with(&mut proc, &mut mem, &mut out, fd, ev),
+            want,
+            "zombie ev={ev:#x}"
+        );
+    }
+
+    proc.note_pid_exit(77, true);
+    for &(ev, want) in &[
+        (0x001, (1, 0x011)),
+        (0x040, (1, 0x050)),
+        (0x041, (1, 0x051)),
+        (0x000, (1, 0x010)),
+    ] {
+        assert_eq!(
+            poll_with(&mut proc, &mut mem, &mut out, fd, ev),
+            want,
+            "reaped ev={ev:#x}"
+        );
+    }
+}
+
+/// Real Linux `epoll` reports `EPOLLRDNORM` (0x40) on an exited/reaped pidfd when requested.
+#[test]
+fn pidfd_epoll_reports_epollrdnorm_when_requested() {
+    use super::syscalls::{Outcome, Process, SYS_EPOLL_CREATE1, SYS_EPOLL_CTL, SYS_EPOLL_PWAIT};
+    use crate::mmu::{Memory, Permission};
+    fn check_mask(proc: &mut Process, mem: &mut Memory, out: &mut Capture, pidfd: u32, mask: u64) -> (i64, u32) {
+        let Outcome::Return(epfd) = proc.dispatch(SYS_EPOLL_CREATE1, [0; 6], mem, out) else {
+            panic!("epoll_create1 failed");
+        };
+        mem.write_u64(0x1000, mask).unwrap();
+        assert_eq!(
+            proc.dispatch(SYS_EPOLL_CTL, [epfd as u64, 1, pidfd.into(), 0x1000, 0, 0], mem, out),
+            Outcome::Return(0)
+        );
+        let Outcome::Return(n) = proc.dispatch(SYS_EPOLL_PWAIT, [epfd as u64, 0x1100, 1, 0, 0, 0], mem, out) else {
+            panic!("epoll_pwait failed");
+        };
+        (n, if n > 0 { mem.read_u32(0x1100).unwrap() } else { 0 })
+    }
+    let mut proc = Process::new(0x10_0000);
+    let mut mem = Memory::new();
+    mem.map_range(0x1000, 0x1000, Permission::READ_WRITE);
+    let mut out = Capture::default();
+    let pidfd = proc.alloc_pidfd(77, 0).unwrap();
+
+    proc.note_pid_exit(77, false);
+    for &(mask, want) in &[(0x01, (1, 0x01)), (0x40, (1, 0x40)), (0x41, (1, 0x41))] {
+        assert_eq!(
+            check_mask(&mut proc, &mut mem, &mut out, pidfd, mask),
+            want,
+            "zombie mask={mask:#x}"
+        );
+    }
+
+    proc.note_pid_exit(77, true);
+    for &(mask, want) in &[(0x01, (1, 0x11)), (0x40, (1, 0x50)), (0x41, (1, 0x51))] {
+        assert_eq!(
+            check_mask(&mut proc, &mut mem, &mut out, pidfd, mask),
+            want,
+            "reaped mask={mask:#x}"
+        );
+    }
+}
+
 /// A forked child runs as a second task: the parent's `wait4` blocks until the child exits, the child's
 /// store stays in its own address space, and its exit status comes back as 42 << 8.
 #[test]
@@ -3058,6 +3283,46 @@ fn exec_reset_keeps_pid_ppid_cwd_root_and_children() {
     std::fs::remove_dir_all(&dir).unwrap();
 }
 
+/// Exec keeps the limits the guest set, as Linux does: `execve` does not reset rlimits, so after
+/// `exec_reset` the same soft and hard values are still reported.
+#[test]
+fn exec_reset_keeps_guest_set_rlimits() {
+    use super::syscalls::{Outcome, Process};
+    use crate::mmu::{Memory, Permission};
+    const GETRLIMIT: u64 = 163;
+    const SETRLIMIT: u64 = 164;
+    const RLIMIT_NOFILE: u64 = 7;
+    const BUF: u64 = 0x2000;
+
+    let mut proc = Process::new(0x1000);
+    let mut mem = Memory::new();
+    mem.map_range(
+        BUF,
+        0x1000,
+        Permission {
+            read: true,
+            write: true,
+            execute: false,
+        },
+    );
+    let mut out = Capture::default();
+    mem.write_u64(BUF, 64).unwrap();
+    mem.write_u64(BUF + 8, 128).unwrap();
+    assert_eq!(
+        proc.dispatch(SETRLIMIT, [RLIMIT_NOFILE, BUF, 0, 0, 0, 0], &mut mem, &mut out),
+        Outcome::Return(0)
+    );
+
+    proc.exec_reset(0x2000, "/args", &[], Vec::new());
+
+    assert_eq!(
+        proc.dispatch(GETRLIMIT, [RLIMIT_NOFILE, BUF, 0, 0, 0, 0], &mut mem, &mut out),
+        Outcome::Return(0)
+    );
+    assert_eq!(mem.read_u64(BUF).unwrap(), 64);
+    assert_eq!(mem.read_u64(BUF + 8).unwrap(), 128);
+}
+
 /// A descriptor opened with `O_CLOEXEC` in its open flags (not only via `F_SETFD` afterwards, as
 /// `exec_closes_o_cloexec_descriptors_and_keeps_the_rest` covers) closes on exec, while a plain
 /// descriptor and the scratch file behind it keep working.
@@ -3970,17 +4235,26 @@ fn getrusage_self_children_einval_and_efault() {
     );
 }
 
-/// `getrlimit` and `prlimit64` report the caps the runner already enforces: `RLIMIT_NOFILE` is 1024 and
-/// `RLIMIT_STACK` is the guest stack. A new limit, another resource, or another pid is rejected.
+/// `getrlimit` and `prlimit64` report the caps the runner already enforces: `RLIMIT_NOFILE` is 1024,
+/// `RLIMIT_STACK` is the guest stack, CPU/FSIZE/DATA/NPROC/AS are infinite, CORE is 0 and MEMLOCK is
+/// 65536. A guest can lower its own limits and read them back, but cannot raise a hard limit, and an
+/// unknown resource or another pid is rejected.
 #[test]
-fn getrlimit_and_prlimit64_report_nofile_as_1024() {
+fn getrlimit_and_prlimit64_report_and_change_limits() {
     const STACK_SIZE: u64 = super::layout::Layout::emulated().stack_size;
-    use super::syscalls::{EFAULT, EINVAL, ESRCH, Outcome, PID, Process};
+    use super::syscalls::{EFAULT, EINVAL, EPERM, ESRCH, Outcome, PID, Process};
     use crate::mmu::{Memory, Permission};
     const GETRLIMIT: u64 = 163;
+    const SETRLIMIT: u64 = 164;
     const PRLIMIT64: u64 = 261;
+    const RLIMIT_CPU: u64 = 0;
+    const RLIMIT_CORE: u64 = 4;
     const RLIMIT_STACK: u64 = 3;
     const RLIMIT_NOFILE: u64 = 7;
+    const RLIMIT_MEMLOCK: u64 = 8;
+    const RLIMIT_AS: u64 = 9;
+    const RLIMIT_RTTIME: u64 = 15;
+    const INFINITY: u64 = u64::MAX;
     const BUF: u64 = 0x2000;
 
     let mut proc = Process::new(0x1000);
@@ -3996,22 +4270,29 @@ fn getrlimit_and_prlimit64_report_nofile_as_1024() {
     );
     let mut out = Capture::default();
     let pair = |mem: &Memory| (mem.read_u64(BUF).unwrap(), mem.read_u64(BUF + 8).unwrap());
+    let set_pair = |mem: &mut Memory, cur: u64, max: u64| {
+        mem.write_u64(BUF, cur).unwrap();
+        mem.write_u64(BUF + 8, max).unwrap();
+    };
+    let get = |proc: &mut Process, mem: &mut Memory, out: &mut Capture, resource: u64| {
+        assert_eq!(
+            proc.dispatch(GETRLIMIT, [resource, BUF, 0, 0, 0, 0], mem, out),
+            Outcome::Return(0)
+        );
+        pair(mem)
+    };
 
+    assert_eq!(get(&mut proc, &mut mem, &mut out, RLIMIT_NOFILE), (1024, 1024));
     assert_eq!(
-        proc.dispatch(GETRLIMIT, [RLIMIT_NOFILE, BUF, 0, 0, 0, 0], &mut mem, &mut out),
-        Outcome::Return(0)
+        get(&mut proc, &mut mem, &mut out, RLIMIT_STACK),
+        (STACK_SIZE, STACK_SIZE)
     );
-    assert_eq!(pair(&mem), (1024, 1024));
-
-    mem.write_u64(BUF, 0).unwrap();
-    mem.write_u64(BUF + 8, 0).unwrap();
+    assert_eq!(get(&mut proc, &mut mem, &mut out, RLIMIT_CPU), (INFINITY, INFINITY));
+    assert_eq!(get(&mut proc, &mut mem, &mut out, RLIMIT_AS), (INFINITY, INFINITY));
+    assert_eq!(get(&mut proc, &mut mem, &mut out, RLIMIT_MEMLOCK), (65536, 65536));
+    assert_eq!(get(&mut proc, &mut mem, &mut out, RLIMIT_CORE), (0, 0));
     assert_eq!(
-        proc.dispatch(GETRLIMIT, [RLIMIT_STACK, BUF, 0, 0, 0, 0], &mut mem, &mut out),
-        Outcome::Return(0)
-    );
-    assert_eq!(pair(&mem), (STACK_SIZE, STACK_SIZE));
-    assert_eq!(
-        proc.dispatch(GETRLIMIT, [9, BUF, 0, 0, 0, 0], &mut mem, &mut out),
+        proc.dispatch(GETRLIMIT, [RLIMIT_RTTIME, BUF, 0, 0, 0, 0], &mut mem, &mut out),
         Outcome::Return(-EINVAL)
     );
     assert_eq!(
@@ -4036,12 +4317,87 @@ fn getrlimit_and_prlimit64_report_nofile_as_1024() {
         proc.dispatch(PRLIMIT64, [0, RLIMIT_NOFILE, 0, 0, 0, 0], &mut mem, &mut out),
         Outcome::Return(0)
     );
+
+    // lowering the soft and hard limit works and is read back
+    set_pair(&mut mem, 100, 200);
+    assert_eq!(
+        proc.dispatch(PRLIMIT64, [0, RLIMIT_NOFILE, BUF, 0, 0, 0], &mut mem, &mut out),
+        Outcome::Return(0)
+    );
+    assert_eq!(get(&mut proc, &mut mem, &mut out, RLIMIT_NOFILE), (100, 200));
+    // a write with old_limit reports the values from before the change
+    set_pair(&mut mem, 10, 20);
     assert_eq!(
         proc.dispatch(PRLIMIT64, [0, RLIMIT_NOFILE, BUF, BUF, 0, 0], &mut mem, &mut out),
+        Outcome::Return(0)
+    );
+    assert_eq!(pair(&mem), (100, 200));
+    assert_eq!(get(&mut proc, &mut mem, &mut out, RLIMIT_NOFILE), (10, 20));
+    // ... and a forked child inherits them
+    let mut child = proc.forked(99);
+    assert_eq!(get(&mut child, &mut mem, &mut out, RLIMIT_NOFILE), (10, 20));
+
+    // cur > max is EINVAL, and raising the hard limit above the one in force is EPERM
+    set_pair(&mut mem, 30, 20);
+    assert_eq!(
+        proc.dispatch(PRLIMIT64, [0, RLIMIT_NOFILE, BUF, 0, 0, 0], &mut mem, &mut out),
+        Outcome::Return(-EINVAL)
+    );
+    set_pair(&mut mem, 20, 30);
+    assert_eq!(
+        proc.dispatch(PRLIMIT64, [0, RLIMIT_NOFILE, BUF, 0, 0, 0], &mut mem, &mut out),
+        Outcome::Return(-EPERM)
+    );
+    // the exact boundary: cur == max is accepted, cur == max + 1 is EINVAL
+    set_pair(&mut mem, 20, 20);
+    assert_eq!(
+        proc.dispatch(PRLIMIT64, [0, RLIMIT_NOFILE, BUF, 0, 0, 0], &mut mem, &mut out),
+        Outcome::Return(0)
+    );
+    assert_eq!(get(&mut proc, &mut mem, &mut out, RLIMIT_NOFILE), (20, 20));
+    set_pair(&mut mem, 21, 20);
+    assert_eq!(
+        proc.dispatch(PRLIMIT64, [0, RLIMIT_NOFILE, BUF, 0, 0, 0], &mut mem, &mut out),
+        Outcome::Return(-EINVAL)
+    );
+
+    // setrlimit takes the same writes, rejects the same cases and the unsupported resources
+    set_pair(&mut mem, STACK_SIZE / 2, STACK_SIZE / 2);
+    assert_eq!(
+        proc.dispatch(SETRLIMIT, [RLIMIT_STACK, BUF, 0, 0, 0, 0], &mut mem, &mut out),
+        Outcome::Return(0)
+    );
+    assert_eq!(
+        get(&mut proc, &mut mem, &mut out, RLIMIT_STACK),
+        (STACK_SIZE / 2, STACK_SIZE / 2)
+    );
+    set_pair(&mut mem, 100, 50);
+    assert_eq!(
+        proc.dispatch(SETRLIMIT, [RLIMIT_STACK, BUF, 0, 0, 0, 0], &mut mem, &mut out),
+        Outcome::Return(-EINVAL)
+    );
+    // NOFILE's hard limit is 20 by now, so its lowered limits stay one-way
+    set_pair(&mut mem, 15, 20);
+    assert_eq!(
+        proc.dispatch(SETRLIMIT, [RLIMIT_NOFILE, BUF, 0, 0, 0, 0], &mut mem, &mut out),
+        Outcome::Return(0)
+    );
+    set_pair(&mut mem, 20, 21);
+    assert_eq!(
+        proc.dispatch(SETRLIMIT, [RLIMIT_NOFILE, BUF, 0, 0, 0, 0], &mut mem, &mut out),
+        Outcome::Return(-EPERM)
+    );
+    assert_eq!(
+        proc.dispatch(SETRLIMIT, [RLIMIT_RTTIME, BUF, 0, 0, 0, 0], &mut mem, &mut out),
         Outcome::Return(-EINVAL)
     );
     assert_eq!(
-        proc.dispatch(PRLIMIT64, [0, 9, 0, BUF, 0, 0], &mut mem, &mut out),
+        proc.dispatch(SETRLIMIT, [RLIMIT_NOFILE, 0x9000_0000, 0, 0, 0, 0], &mut mem, &mut out),
+        Outcome::Return(-EFAULT)
+    );
+
+    assert_eq!(
+        proc.dispatch(PRLIMIT64, [0, RLIMIT_RTTIME, 0, BUF, 0, 0], &mut mem, &mut out),
         Outcome::Return(-EINVAL)
     );
     assert_eq!(
@@ -4050,6 +4406,11 @@ fn getrlimit_and_prlimit64_report_nofile_as_1024() {
     );
     assert_eq!(
         proc.dispatch(PRLIMIT64, [PID, RLIMIT_STACK, 0, 0x9000_0000, 0, 0], &mut mem, &mut out),
+        Outcome::Return(-EFAULT)
+    );
+    set_pair(&mut mem, 1, 1);
+    assert_eq!(
+        proc.dispatch(PRLIMIT64, [0, RLIMIT_NOFILE, 0x9000_0000, 0, 0, 0], &mut mem, &mut out),
         Outcome::Return(-EFAULT)
     );
 }
@@ -8133,7 +8494,7 @@ fn assert_guest_syscall_lines(report: &Report, out: &str, err: &str, checks: usi
 fn guest_syscall_suite_checks_results_and_errors() {
     for tier in TIERS {
         let (report, out, err) = run_guest(&["syscalls"], tier, None);
-        assert_guest_syscall_lines(&report, &out, &err, 168);
+        assert_guest_syscall_lines(&report, &out, &err, 176);
     }
 }
 
@@ -8147,7 +8508,7 @@ fn guest_syscall_suite_covers_root_symlink_and_read_only_errors() {
         std::fs::write(dir.join("motd"), b"hi\n").unwrap();
         std::os::unix::fs::symlink("inside", dir.join("link")).unwrap();
         let (report, out, err) = run_guest(&["syscalls", "root"], tier, Some(dir.clone()));
-        assert_guest_syscall_lines(&report, &out, &err, 174);
+        assert_guest_syscall_lines(&report, &out, &err, 182);
         assert!(out.contains("\nreadlinkat: ok\n"), "{out}");
         assert!(out.contains("\nsetxattr EROFS: ok\n"), "{out}");
         assert!(out.contains("\nfaccessat EROFS: ok\n"), "{out}");

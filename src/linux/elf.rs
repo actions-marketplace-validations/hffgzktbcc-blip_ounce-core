@@ -256,8 +256,6 @@ pub struct Image {
     /// `AT_BASE` for the stack: the interpreter's load base (0 without one); set by the runner
     pub at_base: u64,
     pub phentsize: u64,
-    #[allow(dead_code)] // retained for diagnostics and the loader limit report
-    pub loaded_bytes: u64,
     /// Parsed `.symtab`/`.strtab` symbols for fault symbolication (#475).
     pub symbols: SymbolTable,
 }
@@ -500,7 +498,6 @@ fn apply(bytes: &[u8], plan: LoadPlan, mmu: &mut Memory) -> Result<Image, ElfErr
         phnum,
         phentsize,
     } = plan;
-    let loaded_bytes = pages.len() as u64 * PAGE;
     // Writable while the file bytes are copied in; the segment permissions follow.
     for &p in pages.keys() {
         mmu.map_range(p, PAGE as usize, Permission::READ_WRITE);
@@ -538,7 +535,6 @@ fn apply(bytes: &[u8], plan: LoadPlan, mmu: &mut Memory) -> Result<Image, ElfErr
         interp,
         at_base: 0,
         phentsize,
-        loaded_bytes,
         symbols: SymbolTable::parse(bytes),
     })
 }
@@ -641,20 +637,6 @@ pub fn at_random_bytes(deterministic: bool) -> [u8; 16] {
     b[..8].copy_from_slice(&super::host_entropy().to_le_bytes());
     b[8..].copy_from_slice(&super::host_entropy().to_le_bytes());
     b
-}
-
-/// Maps the stack and builds argc/argv/envp/auxv. Returns the initial `sp` (16-byte aligned).
-#[allow(dead_code)]
-pub fn build_stack(
-    mmu: &mut Memory,
-    layout: &Layout,
-    image: &Image,
-    argv: &[String],
-    envp: &[String],
-    execfn: &str,
-    at_random: [u8; 16],
-) -> Result<u64, ElfError> {
-    build_stack_with_auxv(mmu, layout, image, argv, envp, execfn, at_random).map(|(sp, _)| sp)
 }
 
 /// Whether the program asks for an executable stack: a `PT_GNU_STACK` header with `PF_X`.

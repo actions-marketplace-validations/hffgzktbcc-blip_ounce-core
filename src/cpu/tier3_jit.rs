@@ -1,5 +1,3 @@
-#![allow(dead_code)]
-
 use super::interpreter::Cpu;
 use super::tier2_jit::{BlockExit, Tier2Block};
 use crate::mmu::Memory;
@@ -10,16 +8,14 @@ use std::sync::Arc;
 /// into an unbroken straight-line execution sequence to cut dispatch overhead (see Stage 20 for measured host MIPS).
 #[derive(Debug, Clone)]
 pub struct SuperBlock {
-    pub entry_pc: u64,
     pub fused_blocks: Vec<Tier2Block>,
     pub total_instructions: usize,
     pub static_exit_pc: Option<u64>,
 }
 
 impl SuperBlock {
-    pub fn new(entry_pc: u64) -> Self {
+    pub fn new() -> Self {
         Self {
-            entry_pc,
             fused_blocks: Vec::with_capacity(8),
             total_instructions: 0,
             static_exit_pc: None,
@@ -28,7 +24,7 @@ impl SuperBlock {
 
     /// Forms a Super-Block trace by unrolling and fusing blocks along hot execution paths.
     pub fn form_trace(entry_pc: u64, mmu: &Memory, max_fused: usize) -> Option<Self> {
-        let mut trace = Self::new(entry_pc);
+        let mut trace = Self::new();
         let mut cur_pc = entry_pc;
 
         while trace.fused_blocks.len() < max_fused {
@@ -235,6 +231,9 @@ impl Tier3JitEngine {
 
                 self.total_super_block_executions += 1;
                 let (insn_count, exit) = super_block.execute(cpu, mmu);
+                if cpu.counter_hz == 1_000_000_000 && cpu.counter_started.is_none() {
+                    cpu.counter_ticks = cpu.counter_ticks.wrapping_add(insn_count as u64);
+                }
                 executed += insn_count;
                 self.total_super_block_insns += insn_count as u64;
 
@@ -270,6 +269,36 @@ impl Tier3JitEngine {
         }
 
         (executed, BlockExit::BudgetExceeded)
+    }
+}
+
+/// Test helper: runs a two-instruction program (`start` builds a fresh CPU and memory holding `word; svc #0`) on ONE
+/// Tier-3 engine until the block has been compiled and run as a super-block, calling `check` after every run.
+///
+/// A fresh engine only interprets a pc until it has been entered [`Tier3JitEngine::HOT_THRESHOLD`] times, so a
+/// single `run_slice` on `Tier3JitEngine::new()` checks the interpreter, not the compiled code. Panics if no
+/// compiled block ever ran.
+#[cfg(test)]
+pub(super) fn check_tier3_compiled(start: &dyn Fn() -> (Cpu, Memory), check: &dyn Fn(&Cpu, &str), what: &str) {
+    let mut engine = Tier3JitEngine::new();
+    for round in 0..=Tier3JitEngine::HOT_THRESHOLD {
+        let (mut cpu, mut mem) = start();
+        let before = engine.total_super_block_executions;
+        let exit = engine.run_slice(&mut cpu, &mut mem, 16).1;
+        assert!(matches!(exit, BlockExit::Svc { .. }), "Tier-3 {what}: {exit:?}");
+        let compiled = engine.total_super_block_executions > before;
+        check(
+            &cpu,
+            if compiled {
+                "Tier-3 (compiled)"
+            } else {
+                "Tier-3 (interpreting until hot)"
+            },
+        );
+        assert!(
+            compiled || round < Tier3JitEngine::HOT_THRESHOLD,
+            "Tier-3 never compiled the block for {what}"
+        );
     }
 }
 
