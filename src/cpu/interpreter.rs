@@ -20,11 +20,9 @@
 // OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 // SOFTWARE.
 
-#![allow(dead_code)]
-
 use super::instructions::{
     AtomicOp, BranchRegOp, Condition, DataProc1Op, FpOp2, Instruction, LogicalOp, MoveWideOp, PacModifier, PauthOp,
-    ShiftType, SimdFpOp2, SimdFpOp3, SimdImmOp, SimdOp2, SimdShiftOp,
+    ShiftType, SimdFpOp3, SimdImmOp, SimdOp2, SimdShiftOp,
 };
 use super::pauth::{self, PointerAuth};
 use super::simd;
@@ -68,6 +66,7 @@ pub enum CpuError {
     Breakpoint { imm: u16, pc: u64 },
 
     #[error("CPU halted: {0}")]
+    #[allow(dead_code)] // matched by the runner, but no engine constructs it today
     Halted(String),
 
     /// Branch Target exception: an indirect branch into a guarded page did not land on a valid
@@ -83,6 +82,7 @@ pub enum StepResult {
     /// Horizon OS Supervisor Call triggered (SVC #imm)
     Svc(u16),
     /// Process exited or CPU halted
+    #[allow(dead_code)] // matched by the runners, but no engine constructs it today
     Halt(String),
 }
 
@@ -3134,24 +3134,6 @@ impl Cpu {
                 Ok(StepResult::Continue)
             }
 
-            Instruction::SimdSatAddSub {
-                rd,
-                rn,
-                rm,
-                op,
-                esize,
-                q,
-                scalar,
-            } => {
-                let (n, m) = (self.regs.read_q(rn), self.regs.read_q(rm));
-                let (r, sat) = simd::sat_add_sub(op, n, m, esize as u32, q, scalar);
-                if sat {
-                    self.regs.fpsr |= super::registers::FPSR_QC;
-                }
-                self.regs.write_q(rd, r);
-                self.regs.advance_pc();
-                Ok(StepResult::Continue)
-            }
             Instruction::SimdSatLong {
                 rd,
                 rn,
@@ -5576,10 +5558,6 @@ mod intvec_tests {
 }
 
 impl Cpu {
-    /// FPCR selects a non-default RMode, FZ or DN: arithmetic goes through the soft-float path.
-    fn soft_fp(&self) -> bool {
-        self.regs.fpcr & softfp::FPCR_ARITH_MASK != 0
-    }
     fn fp_env(&self, double: bool) -> (FpFmt, FpEnv) {
         (
             if double { softfp::F64 } else { softfp::F32 },
@@ -5604,42 +5582,6 @@ impl Cpu {
         } else {
             f32::from_bits(b as u32) as f64
         }
-    }
-}
-
-/// Arm `FPMulAdd` for `n * m + a`: a quiet-NaN addend with `0 * inf` gives the default NaN, otherwise the NaN
-/// of the addend, then `n`, then `m` propagates (signalling first); else the fused result.
-fn fp_fused<T: FpNum + FpFused>(n: T, m: T, a: T) -> T {
-    if a.is_qnan() && n.zero_times_inf(m) {
-        return T::default_nan();
-    }
-    FpNum::process_nans(&[a, n, m]).unwrap_or_else(|| n.fused(m, a).default_nan_if_nan())
-}
-trait FpFused: Sized {
-    fn zero_times_inf(self, m: Self) -> bool;
-    fn default_nan() -> Self;
-    fn fused(self, m: Self, a: Self) -> Self;
-}
-impl FpFused for f32 {
-    fn zero_times_inf(self, m: Self) -> bool {
-        (self == 0.0 && m.is_infinite()) || (self.is_infinite() && m == 0.0)
-    }
-    fn default_nan() -> Self {
-        f32::NAN
-    }
-    fn fused(self, m: Self, a: Self) -> Self {
-        self.mul_add(m, a)
-    }
-}
-impl FpFused for f64 {
-    fn zero_times_inf(self, m: Self) -> bool {
-        (self == 0.0 && m.is_infinite()) || (self.is_infinite() && m == 0.0)
-    }
-    fn default_nan() -> Self {
-        f64::NAN
-    }
-    fn fused(self, m: Self, a: Self) -> Self {
-        self.mul_add(m, a)
     }
 }
 
