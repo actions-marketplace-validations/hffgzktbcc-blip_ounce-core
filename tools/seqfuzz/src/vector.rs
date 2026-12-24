@@ -22,7 +22,7 @@ pub(crate) fn data_word(rng: &mut SplitMix64) -> u32 {
 }
 
 /// Mostly `v0..v3`, so that words depend on each other; else any of the 32.
-fn vreg(rng: &mut SplitMix64) -> u32 {
+pub(crate) fn vreg(rng: &mut SplitMix64) -> u32 {
     if rng.below(2) == 0 { rng.below(4) } else { rng.below(32) }
 }
 
@@ -161,13 +161,13 @@ enum Base {
 }
 
 /// A number in `min..=max`.
-fn within(rng: &mut SplitMix64, min: i32, max: i32) -> i32 {
+pub(crate) fn within(rng: &mut SplitMix64, min: i32, max: i32) -> i32 {
     min + rng.below((max - min + 1) as u64) as i32
 }
 
-/// Points `x17` or SP (`rd`) `at` bytes into the scratch area. For `x17` and a
-/// large unsigned offset, `at` is far below it.
-fn point(rng: &mut SplitMix64, rd: u32, at: i32) -> Unit {
+/// Points `x<rd>`, or SP if `rd` is 31, `at` bytes into the scratch area. For
+/// `x17` and a large unsigned offset, `at` is far below it.
+pub(crate) fn point(rng: &mut SplitMix64, rd: u32, at: i32) -> Unit {
     let r = rng.below(3);
     set_base(rd, r, at - 64 * r as i32)
 }
@@ -196,9 +196,9 @@ fn place(rng: &mut SplitMix64, base: Base, len: i32, scale: i32, (min, max): (i3
     (rn, setup, within(rng, lowest, highest))
 }
 
-/// Folds a base the unit set into a register, so that a wrong writeback reaches
-/// the digest.
-fn fold_base(rng: &mut SplitMix64, unit: &mut Unit, rn: u32) {
+/// Folds an `x17` or SP base the unit set into a register, so that a wrong
+/// writeback, or any other write to it, reaches the digest.
+pub(crate) fn fold_base(rng: &mut SplitMix64, unit: &mut Unit, rn: u32) {
     if rn == 31 {
         unit.push(READ_SP);
     }
@@ -315,7 +315,7 @@ fn register_unit(rng: &mut SplitMix64, load: u32) -> Unit {
 // Encodings. `templates_match_gas` pins each against GNU `as`.
 
 /// AdvSIMD three same.
-fn three_same(q: u32, u: u32, size: u32, opcode: u32, rm: u32, rn: u32, rd: u32) -> u32 {
+pub(crate) fn three_same(q: u32, u: u32, size: u32, opcode: u32, rm: u32, rn: u32, rd: u32) -> u32 {
     0x0e20_0400 | (q << 30) | (u << 29) | (size << 22) | (rm << 16) | (opcode << 11) | (rn << 5) | rd
 }
 
@@ -340,7 +340,7 @@ fn dup_scalar(imm5: u32, rn: u32, rd: u32) -> u32 {
 }
 
 /// `DUP` (general).
-fn dup_general(q: u32, imm5: u32, rn: u32, rd: u32) -> u32 {
+pub(crate) fn dup_general(q: u32, imm5: u32, rn: u32, rd: u32) -> u32 {
     0x0e00_0c00 | (q << 30) | (imm5 << 16) | (rn << 5) | rd
 }
 

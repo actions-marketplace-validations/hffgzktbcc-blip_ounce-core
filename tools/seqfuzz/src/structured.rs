@@ -1,12 +1,15 @@
 //! Frozen profiles, and the `structured` one: the M2 words plus immediate
 //! forms, more branches, loops, calls, stack use and more addressing forms; the
-//! `stateful` one adds what is in `stateful.rs` to those. The `vector` one has
-//! plain words and forward branches, and what is in `vector.rs`.
+//! `stateful` one adds what is in `stateful.rs` to those. The `vector`,
+//! `atomic` and `vector-fp` ones have plain words and forward branches, and what
+//! is in `vector.rs`, `atomic.rs` or `vector_fp.rs`.
 
-use crate::elf::{build, build_stateful, build_vector};
+use crate::atomic::{cas_unit, casp_unit, ordered_unit, rmw_unit};
+use crate::elf::{build, build_atomic, build_stateful, build_vector, build_vector_fp};
 use crate::r#gen::{SplitMix64, generate, word};
 use crate::stateful::{compare_swap_unit, failing_unit, fp_unit, fpcr_unit, retry_unit};
 use crate::vector::{data_word, memory_unit as vector_memory_unit};
+use crate::vector_fp::{by_element_word, special_unit, three_same_word};
 
 /// Which words one seed means. Profiles are frozen, so old seeds replay.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -16,6 +19,8 @@ pub enum Profile {
     Structured,
     Stateful,
     Vector,
+    Atomic,
+    VectorFp,
 }
 
 impl Profile {
@@ -26,6 +31,8 @@ impl Profile {
             Profile::Structured => "structured",
             Profile::Stateful => "stateful",
             Profile::Vector => "vector",
+            Profile::Atomic => "atomic",
+            Profile::VectorFp => "vector-fp",
         }
     }
 }
@@ -43,6 +50,12 @@ const STATEFUL_STREAM: u64 = 0x8ebc_6af0_9c88_c6e3;
 /// The same for `vector`.
 const VECTOR_STREAM: u64 = 0x5899_65cc_7537_4cc3;
 
+/// The same for `atomic`.
+const ATOMIC_STREAM: u64 = 0x1d8e_4e27_c47d_124f;
+
+/// The same for `vector-fp`.
+const VECTOR_FP_STREAM: u64 = 0xeb44_acca_b455_d165;
+
 /// A branch targets the start of one of the next `HOPS` units, or the end.
 const HOPS: u64 = 8;
 
@@ -56,6 +69,8 @@ pub fn generate_units(p: Profile, seed: u64, len: usize) -> Vec<Unit> {
         }),
         Profile::Stateful => sequence(seed ^ STATEFUL_STREAM, len, stateful_unit),
         Profile::Vector => sequence(seed ^ VECTOR_STREAM, len, vector_unit),
+        Profile::Atomic => sequence(seed ^ ATOMIC_STREAM, len, atomic_unit),
+        Profile::VectorFp => sequence(seed ^ VECTOR_FP_STREAM, len, vector_fp_unit),
     }
 }
 
@@ -70,6 +85,8 @@ pub fn build_profile(p: Profile, seed: u64, words: &[u32]) -> Vec<u8> {
         Profile::Basic | Profile::Structured => build(seed, words),
         Profile::Stateful => build_stateful(seed, words),
         Profile::Vector => build_vector(seed, words),
+        Profile::Atomic => build_atomic(seed, words),
+        Profile::VectorFp => build_vector_fp(seed, words),
     }
 }
 
@@ -148,6 +165,33 @@ fn vector_unit(rng: &mut SplitMix64) -> Draw {
         3 => return (vec![branch(rng)], Some(1 + rng.below(HOPS) as usize)),
         4..=9 => vec![data_word(rng)],
         _ => vector_memory_unit(rng),
+    };
+    (unit, None)
+}
+
+/// Atomics and acquire and release accesses, with enough plain words and forward
+/// branches that Tier-4 has something to compile before it lowers any of them.
+fn atomic_unit(rng: &mut SplitMix64) -> Draw {
+    let unit = match rng.below(16) {
+        0..=2 => vec![plain(rng)],
+        3 => return (vec![branch(rng)], Some(1 + rng.below(HOPS) as usize)),
+        4..=9 => rmw_unit(rng),
+        10 | 11 => cas_unit(rng),
+        12 => casp_unit(rng),
+        _ => ordered_unit(rng),
+    };
+    (unit, None)
+}
+
+/// Vector FP words, with enough plain words and forward branches that Tier-4 has
+/// something to compile before it lowers any of them.
+fn vector_fp_unit(rng: &mut SplitMix64) -> Draw {
+    let unit = match rng.below(32) {
+        0..=5 => vec![plain(rng)],
+        6 | 7 => return (vec![branch(rng)], Some(1 + rng.below(HOPS) as usize)),
+        8..=18 => vec![three_same_word(rng)],
+        19..=30 => vec![by_element_word(rng)],
+        _ => special_unit(rng),
     };
     (unit, None)
 }
@@ -659,6 +703,91 @@ mod tests {
             }
         }
         assert!(seen.iter().all(|&n| n > 500), "{seen:?}");
+    }
+
+    #[test]
+    fn atomic_units_mix_integer_branch_and_atomic_accesses() {
+        for len in (1..=64).chain([MAX_LEN]) {
+            for seed in 0..20 {
+                let units = generate_units(Profile::Atomic, seed, len);
+                assert!(units.iter().all(|u| !u.is_empty()));
+                assert_eq!(units.concat().len(), len, "seed {seed} len {len}");
+                assert_eq!(units, generate_units(Profile::Atomic, seed, len));
+            }
+        }
+        // Integer words, forward branches, and units with an LSE, compare or ordered access.
+        let mut seen = [0u32; 3];
+        for seed in 0..500 {
+            let units = generate_units(Profile::Atomic, seed, 48);
+            let mut starts = vec![0i64];
+            for unit in &units {
+                starts.push(starts[starts.len() - 1] + unit.len() as i64);
+            }
+            for (i, unit) in units.iter().enumerate() {
+                let atomic = unit.iter().any(|&w| {
+                    let group = w & 0x3f00_0000 == 0x0800_0000;
+                    // An exclusive has o2 (bit 23) clear, unless it is CASP (bit 31 clear, bit 21 set).
+                    let casp = w & 0x8020_0000 == 0x0020_0000;
+                    assert!(!group || w & 0x0080_0000 != 0 || casp, "{w:#010x}: exclusive");
+                    group || w & 0x3f20_0c00 == 0x3820_0000 || w & 0x3f20_0c00 == 0x1900_0000
+                });
+                let kind = if let Some(off) = branch_offset(unit[0]) {
+                    let target = starts[i] + off;
+                    let k = starts.iter().position(|&s| s == target);
+                    assert!(k.is_some_and(|k| k > i && k <= i + 8), "seed {seed} unit {i}");
+                    1
+                } else if atomic {
+                    2
+                } else {
+                    assert_eq!(unit.len(), 1, "seed {seed}: {unit:08x?}");
+                    0
+                };
+                seen[kind] += 1;
+            }
+        }
+        assert!(seen.iter().all(|&n| n > 500), "{seen:?}");
+    }
+
+    #[test]
+    fn vector_fp_units_mix_integer_branch_and_fp_words() {
+        for len in (1..=64).chain([MAX_LEN]) {
+            for seed in 0..20 {
+                let units = generate_units(Profile::VectorFp, seed, len);
+                assert!(units.iter().all(|u| !u.is_empty()));
+                assert_eq!(units.concat().len(), len, "seed {seed} len {len}");
+                assert_eq!(units, generate_units(Profile::VectorFp, seed, len));
+            }
+        }
+        // Integer words, forward branches, three-same words, by-element words and units that set their operands.
+        let mut seen = [0u32; 5];
+        for seed in 0..500 {
+            let units = generate_units(Profile::VectorFp, seed, 48);
+            let mut starts = vec![0i64];
+            for unit in &units {
+                starts.push(starts[starts.len() - 1] + unit.len() as i64);
+            }
+            for (i, unit) in units.iter().enumerate() {
+                let w = unit[0];
+                let kind = if let Some(off) = branch_offset(w) {
+                    let target = starts[i] + off;
+                    let k = starts.iter().position(|&s| s == target);
+                    assert!(k.is_some_and(|k| k > i && k <= i + 8), "seed {seed} unit {i}");
+                    1
+                } else if unit.len() > 1 {
+                    // It ends with an FP word, after a `dup` to each operand.
+                    assert_eq!(unit.iter().filter(|&&w| w & 0xffff_ffe0 == 0x4e08_0e20).count(), 3);
+                    4
+                } else if w & 0x9f20_0400 == 0x0e20_0400 {
+                    2
+                } else if w & 0x9f00_0400 == 0x0f00_0000 || w & 0xdf00_0400 == 0x5f00_0000 {
+                    3
+                } else {
+                    0
+                };
+                seen[kind] += 1;
+            }
+        }
+        assert!(seen.iter().all(|&n| n > 300), "{seen:?}");
     }
 
     /// Words recorded from GNU `as`.

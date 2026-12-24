@@ -34,6 +34,7 @@ does **not** show.
   - [Forked processes are copies, scheduled one at a time.](#forked-processes-are-copies-scheduled-one-at-a-time)
   - [execve/execveat replace the process image.](#execveexecveat-replace-the-process-image)
   - [Host memory for translated code is capped, per tier.](#host-memory-for-translated-code-is-capped-per-tier)
+  - [Tier-4 can under-report FPSR exception flags.](#tier-4-can-under-report-fpsr-exception-flags)
   - [Files are a bounded in-memory scratch area:](#files-are-a-bounded-in-memory-scratch-area)
   - [File locks:](#file-locks)
   - [Standard input is empty](#standard-input-is-empty)
@@ -117,12 +118,16 @@ does **not** show.
   Tier-4 when the words contain `MRS`/`MSR FPSR`, and compares nothing further when a side hits the budget.
 - [`tools/seqfuzz`](../tools/seqfuzz/README.md) compares seeded sequences from a fixed list of encodings between the
   AArch64 host's chip and the interpreter, Tier-3 and Tier-4, by one 8-byte state digest per seed. It does not cover
-  atomics, half precision or vector floating point. The default `basic` profile has no backward branch other than the
+  half precision. The default `basic` profile has no backward branch other than the
   outer loop, no exclusives, `FPCR` 0 and scalar `D` arithmetic; `--profile structured` adds only short counted loops,
   calls, stack use and more addressing forms, with no nesting. `--profile stateful` adds exclusive sequences, the 16
   `FPCR` `RMode`/`FZ`/`DN` modes and scalar `S`/`D` FP; it compares `FPSR` exception flags on odd seeds only, and no
-  store-exclusive status that hardware may vary. Only `--profile vector` has vector instructions: listed integer words,
-  and SIMD&FP loads and stores inside the scratch bytes, none of which faults. A
+  store-exclusive status that hardware may vary. Only `--profile vector` and `vector-fp` have vector instructions:
+  `vector` has listed integer words, and SIMD&FP loads and stores inside the scratch bytes, none of which faults;
+  `vector-fp` has `FADD`, `FSUB`, `FMUL`, `FDIV`, `FMLA` and `FMLS` on `.2S`, `.4S` and `.2D` and `FMUL`, `FMLA` and
+  `FMLS` by element, with `FPCR` 0 and `FPSR` flags compared on odd seeds only. Only `--profile atomic` has LSE
+  atomics, `LDAR`/`STLR`, `LDLAR`/`STLLR`, `LDAPR` and `LDAPUR`/`STLUR`, on one thread and inside one 16-byte block of
+  the scratch bytes, so it says nothing about memory ordering or faults. A
   [nightly workflow](verify/seqfuzz/README.md) runs fresh seeds on the GitHub Arm runner; a run covers only its own
   seeds and that chip.
 
@@ -219,11 +224,24 @@ the entry PC when Tier-4 exits to Tier-3 (or `<cold>`, `<fpcr>`, `<bti>`); becau
 super-block on that step, `sum(insns)` matches `fallback_insns` exactly. As of `#1089` M1, Tier-4 also lowers
 `MultiplyLong`, `MultiplyHigh`, `DataProc1` (`RBIT`/`REV16`/`REV32`/`REV64`/`CLZ`/`CLS`), `AddSubCarry`
 (`ADC`/`ADCS`/`SBC`/`SBCS`), and `LoadLiteral` (`Wt`/`Xt`/`SW`/`St`/`Dt`/`Qt`) natively. As of M2 it also lowers vector
-loads (`B`/`H`/`S`/`D`/`Q`; unscaled, pre/post-index, register offset, `S`/`D`/`Q` pairs) and vector stores of up to 8
-bytes in the same forms. `Q` stores in those forms still fall back, so the `SimdLoadStore`, `SimdLoadStoreReg` and
-`SimdLoadStorePair` rows now count only them (`STR Qt` with an unsigned immediate offset was already native). Atomics,
-exclusives, vector structure loads/stores (`LD1`-`LD4`, `ST1`-`ST4`), most vector ALU classes, `Crc32`, crypto, and SVE
-continue to fall back to Tier-3.
+loads and stores (`B`/`H`/`S`/`D`/`Q`; unscaled, pre/post-index, register offset, `S`/`D`/`Q` pairs). A `Q` store in
+those forms checks both pages before it writes, one register at a time in a pair, as the interpreter does (`STR Qt`
+with an unsigned immediate offset was already native and still writes its two halves in turn). Vector `EXT` (`.8B`
+and `.16B`, every index) is native too, as are `FMUL`, `FMLA` and `FMLS` by element on `.2S`, `.4S` and `.2D` and their
+scalar `S`/`D` forms (every index). Those by-element forms fall back to Tier-3 while FPCR.RMode, FZ or DN is set and,
+because compiled FP raises no exception flags, once the program has touched `FPSR` (what ran before is
+[not recovered](#tier-4-can-under-report-fpsr-exception-flags)); `FMLA`/`FMLS` also fall back on an x86-64 host without
+AVX and FMA3. A block and a region take at most 32 lanes of them (8 `FMLA .4S`), because compile time grows much faster
+than linearly with the lanes in one region, so longer code is split. With operands spread over `v0`-`v31`, in straight
+runs and in blocks with back-edges, the slowest region compiled in 0.12 s and a run of 248 `FMLA .4S` took about 0.4 s;
+without the budget one region of those took up to 17 s (each measured once on a shared x86-64 machine).
+As of M3 Tier-4 also lowers LSE `LD<op>`, `ST<op>` and `SWP` (`B`/`H`/`W`/`X`) and
+`LDAR`/`STLR` (with `LDLAR`/`STLLR`) to an ordinary load and/or store: guest threads run one at a time on one host
+thread and are not switched inside an instruction, so that is atomic for them; parallel guest threads
+([#1096](https://github.com/hffgzktbcc-blip/ounce-core/issues/1096)) would need host atomics. `CAS`/`CASP`,
+exclusives, `LDAPR`/`LDAPUR`/`STLUR`, vector structure loads/stores (`LD1`-`LD4`, `ST1`-`ST4`), most vector ALU
+classes (including `FMULX`, half-precision and `FMLAL`/`FMLSL` by element), `Crc32`, crypto, and SVE continue to fall
+back to Tier-3.
 
 ## Detail for three long table rows
 
@@ -233,7 +251,8 @@ Each bullet moves text unchanged from the row named in bold.
 
 - The cumulative exception flags (IOC, DZC, OFC, UFC, IXC, IDC) are modelled in `FPSR` by the interpreter and Tier-3
   (unit test `fpsr_exception_flags_accumulate_and_clear` in `src/cpu/interpreter.rs`), and Tier-4 hands FP to the
-  interpreter once a program touches `FPSR`; trap enables are stored but never trap.
+  interpreter once a program touches `FPSR` ([not what Tier-4 compiled before
+  that](#tier-4-can-under-report-fpsr-exception-flags)); trap enables are stored but never trap.
 - FPCR rounding mode, flush-to-zero and default-NaN are modelled for FP arithmetic, FMA, sqrt, FRINT*, single/double
   FCVT, int conversions and compares, and scalar half precision (#553, #554, #558), and match a qemu-user AArch64
   reference on the fp-edge corpus at all nine FPCR values;
@@ -375,8 +394,9 @@ These were last fully checked against the source at `main` (`6085cad`, 17 Dec 20
 - Guest threads run on one host thread, one at a time: `clone` with `pthread_create`'s flags, `futex` (`WAIT`, `WAKE`,
   the `BITSET` forms, `REQUEUE`, `CMP_REQUEUE`, `WAKE_OP`), `CLONE_CHILD_CLEARTID` joins, per-thread `TPIDR_EL0`, `gettid`
   and `prctl(PR_SET_NAME)`.
-- A thread runs until it blocks, yields, sleeps while another can run, exits, or has run 20,000 instructions, so the
-  schedule is the same on every run.
+- A thread runs until it blocks, yields, sleeps while another can run, exits, or has run 20,000 instructions without a
+  system call, so the schedule is the same on every run. An `rt_sigtimedwait` that returns `EAGAIN` also gives the next
+  thread a turn, so that a zero-timeout loop lets the sender run.
 - `run-elf --seed=N` replaces that fixed creation-order choice with a seeded one among the runnable threads: the same
   seed replays the same interleaving and a different seed explores a different one (reproducible race exploration),
   while the quantum, blocking and wake rules are unchanged; without the flag the schedule is exactly the old one.
@@ -399,11 +419,28 @@ These were last fully checked against the source at `main` (`6085cad`, 17 Dec 20
 - Not supported: `clone3` (ENOSYS; glibc falls back to `clone`), PI futexes, robust-futex recovery
   (`set_robust_list` returns 0, or EINVAL for a size other than 24, but the list is never walked at thread exit, so no
   mutex is marked `FUTEX_OWNER_DIED`), restartable sequences (`rseq` returns ENOSYS, as on a kernel built without
-  `CONFIG_RSEQ`; no registration is kept and no `cpu_id` is written), and `rt_sigtimedwait`/`sigwait`/`signalfd4`.
+  `CONFIG_RSEQ`; no registration is kept and no `cpu_id` is written), and `signalfd4`.
 - Each thread owns its signal mask (inherited on `clone(CLONE_THREAD)`), its `sigaltstack` (starts `SS_DISABLE` on new
   threads, matching Linux 6.18.65), and its `tgkill`/`tkill` queue; raised signals with guest handlers are delivered to
   the targeted thread (or an unblocked thread for process-directed signals) at syscall and slice boundaries on every
   engine (`mt_signals.elf`). Blocked `read`/`futex`/`ppoll` calls are still not interrupted by a raised signal.
+- `rt_sigtimedwait` (`sigwait`, `sigwaitinfo`, `sigtimedwait`) takes a signal from the thread's queue or the process's,
+  in Linux's order, with its `siginfo`. A process-directed signal goes to the first thread in creation order that waits
+  for it or does not block it, and a handled signal that is not waited for ends the wait with `EINTR` (`sigwait.elf`).
+- A `sigtimedwait` timeout ends the wait at the next system call or slice boundary after the guest clock passes it. When
+  no guest task can run, timed `futex`, `pselect6` and `epoll_pwait` waits expire first, then the clock moves to the
+  earliest `sigtimedwait` timeout or `SIGALRM` that ends a wait; so a long `futex` timeout can end before a shorter
+  `sigtimedwait` one. A `nanosleep` that nothing else can run beside holds both up until it returns. A wait that nothing
+  can end stops the run as a deadlock, where Linux hangs.
+- Under `--deterministic` each process has its own virtual clock, moved by its own sleeps and by the run's retired
+  instructions (one nanosecond each). Another process's sleeps do not bring a waiting process's timeout or alarm nearer,
+  so it can take a signal that Linux would send only after them. `CLOCK_MONOTONIC` does not count the instructions, so
+  `EAGAIN` can also come before the guest clock shows the whole timeout.
+- A handler is entered only when its thread next runs. If `SIGALRM` goes to a thread blocked in `futex` (in
+  `pthread_join`, say) and only its handler would wake the waiter, the run stops as a deadlock, where Linux runs the
+  handler.
+- Linux can also end a second thread's wait for the same process-directed signal with `EINTR` (seen on `x86_64` Linux
+  6.18); here that wait goes on.
 - NUMA memory policy syscalls (`mbind`, `get_mempolicy`, `set_mempolicy`, `set_mempolicy_home_node`) return `ENOSYS`, as
   on a kernel built without `CONFIG_NUMA`.
 - `epoll` (`epoll_create1`, `epoll_ctl`, `epoll_pwait`) watches pipes, sockets, eventfds, timerfds and the standard
@@ -473,8 +510,9 @@ These were last fully checked against the source at `main` (`6085cad`, 17 Dec 20
 - Limits: a parent blocked in `read`, `futex`, `ppoll`/`pause` or a similar wait is not woken by it, as for `SIGALRM`;
 - tasks switch when one blocks or exits, and also when a guest polls for another process - a `wait4` or `waitid` with
   `WNOHANG` that found nothing to reap, a `waitid(P_PIDFD)` that returned `EAGAIN`, a `kill(pid, 0)` that found another
-  guest process, `sched_yield`, or a completed `nanosleep`/`clock_nanosleep` hands the CPU to the next runnable task - so
-  a poll loop lets its child run, but a parent that spins on plain instructions never does;
+  guest process, an `rt_sigtimedwait` that returned `EAGAIN`, `sched_yield`, or a completed `nanosleep`/`clock_nanosleep`
+  hands the CPU to the next runnable task - so a poll loop lets its child run, but a parent that spins on plain
+  instructions never does;
 - a `SIGCHLD` disposition of `SIG_IGN`, or `SA_NOCLDWAIT`, makes the kernel reap an exiting child itself, as Linux's
   `do_notify_parent` does (a child cloned with another exit signal is not affected): no zombie stays, so a later
   `wait4`/`waitid` blocks while a child still runs and then says `ECHILD`, and `kill(pid, 0)` on the gone child is
@@ -555,6 +593,16 @@ These were last fully checked against the source at `main` (`6085cad`, 17 Dec 20
 - Measured on one Apple M3 (peak memory footprint, programs of 1,000,000 and 4,000,000 basic blocks run 6 times,
   [script](../scripts/verify/tier3_memory.sh)): Tier-3 292 MB and 280 MB, Tier-4 357 MB and 348 MB.
 - With hot code (run 70 times) Tier-4's compiled regions cost much more: about 2.3 GB at 500,000 blocks.
+
+### Tier-4 can under-report `FPSR` exception flags.
+
+- Compiled FP raises no flags: scalar arithmetic, fused multiply-add, square root, compares and conversions, and
+  `FMUL`/`FMLA`/`FMLS` by element.
+- Flags raised only by compiled code before the program first accesses `FPSR` are lost, so that first `MRS FPSR` can
+  read too few. A loop that first overflows after it has been compiled reads `0x14` (OFC, IXC) on the interpreter,
+  Tier-3 and `qemu-aarch64`, and `0` on Tier-4.
+- From that first access on, Tier-4 leaves FP to Tier-3 and the flags accumulate. A program that accesses `FPSR` before
+  it computes, as `feclearexcept` does, is not affected.
 
 ### Files are a bounded in-memory scratch area:
 
@@ -750,6 +798,19 @@ These were last fully checked against the source at `main` (`6085cad`, 17 Dec 20
   `FADD`/`FSUB`/`FMUL`, `FABS`/`FNEG`/`FSQRT`, `FMAX`/`FMIN`/`FMAXNM`/`FMINNM`,
   `FMLA`/`FMLS`/`FNMLA`/`FNMLS`/`FMAD`/`FMSB`/`FNMAD`/`FNMSB` via `softfp`) are implemented on the interpreter, Tier-3 and
   Tier-4 (via Tier-3 fallback).
+- The forms with an immediate operand also run on all three: `ADD`/`SUB`/`SUBR`/`SQADD`/`UQADD`/`SQSUB`/`UQSUB`,
+  `SMAX`/`SMIN`/`UMAX`/`UMIN`/`MUL`, `AND`/`ORR`/`EOR`/`DUPM`, `FMOV` (`FDUP`, and predicated `FCPY`), unpredicated
+  `LSL`/`LSR`/`ASR`, `ASRD`, predicated `FADD`/`FSUB`/`FSUBR`/`FMUL`/`FMAXNM`/`FMINNM`/`FMAX`/`FMIN` with their
+  constant, and `FCM{GE,GT,LT,LE,EQ,NE}` with `#0.0`. Wide-element shifts and `FTMAD` are not implemented. These were
+  checked against `qemu-aarch64` 8.2.2 (`-cpu max,sve128=on`), **not against SVE hardware**: every immediate value of
+  every encoding, with mostly fixed register fields and random plus edge-case inputs (`FPCR` `RMode`/`FZ`/`FZ16`/`DN`
+  swept for the FP forms), gave the same results, `FPSR` and NZCV on all three, and the decoder accepts exactly the
+  words of these encodings that qemu runs. Counts, from a local run that is not committed: 134,688 words
+  enumerated against the decoder, and 64,738 defined words (438,720 executions) with identical results. The `sve-kat`
+  harness now includes these forms.
+- Known difference from `qemu-aarch64` in the older vector-operand FP forms: with `FPCR.FZ` or `FZ16` set, half-precision
+  `FSQRT`, `FCM*`, `FMAX`/`FMIN` (and `NM`) and the FP reductions follow `FZ` where they should follow `FZ16`, and
+  single- and double-precision `FCM*`, `FMAX`/`FMIN` and reductions do not set `FPSR.IDC` when they flush an input.
 - The SVE2 bitwise ternary instructions `EOR3`, `BCAX`, `BSL`, `BSL1N`, `BSL2N` and `NBSL`, the
   absolute-difference-and-accumulate pair `SABA`/`UABA`, and the predicated halving adds and subtracts
   `SHADD`/`UHADD`/`SHSUB`/`UHSUB`/`SRHADD`/`URHADD`/`SHSUBR`/`UHSUBR`, and the predicated saturating adds and subtracts
@@ -863,7 +924,8 @@ it does not do or show:
 ### Raised signals use per-thread masks and queues.
 
 - A signal raised with `tgkill` or `tkill` targets the named live thread's queue and mask; process-directed signals
-  (`kill`, `rt_sigqueueinfo`, child exit, `SIGALRM`) are delivered to any unblocked thread (`mt_signals.elf`,
+  (`kill`, `rt_sigqueueinfo`, child exit, `SIGALRM`) are delivered to any unblocked thread, or to one waiting for them
+  in `rt_sigtimedwait` (`mt_signals.elf`,
   `a_raised_signal_with_a_handler_and_two_threads_delivers_to_the_target_thread`,
   `raised_signals_and_brk_reach_guest_handlers_on_every_tier`).
 - Delivery happens at syscall return (`rt_sigreturn` included), thread switches, and slice boundaries; blocked `read`,
