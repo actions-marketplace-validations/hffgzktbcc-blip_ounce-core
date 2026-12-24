@@ -564,11 +564,11 @@ fn brk_without_a_handler_stays_a_breakpoint_stop_on_every_tier() {
     }
 }
 
-/// The signal mask is shared by all guest threads here, so a raised signal with a handler is delivered only
-/// while there is one thread; with more it stays a named stop rather than running on the wrong thread.
+/// With per-thread signal masks and queues, a raised signal with a handler and two threads
+/// delivers to the targeted thread instead of stopping as unimplemented.
 #[test]
-fn a_raised_signal_with_a_handler_and_two_threads_is_unimplemented() {
-    use super::runner::{SvcAction, SvcStop, handle_svc};
+fn a_raised_signal_with_a_handler_and_two_threads_delivers_to_the_target_thread() {
+    use super::runner::{SvcAction, handle_svc};
     use super::syscalls::{PID, Process};
     use super::threads::Threads;
     use crate::cpu::Cpu;
@@ -600,15 +600,55 @@ fn a_raised_signal_with_a_handler_and_two_threads_is_unimplemented() {
         &mut threads,
     );
     assert!(matches!(cloned, SvcAction::Continue));
+    let other_tid = cpu.regs.read_x(0);
     let tid = u64::from(threads.current_tid());
-    let raised = call(131, [PID, tid, 10, 0, 0, 0], &mut cpu, &mut mmu, &mut threads);
-    let SvcAction::Stop(SvcStop::Unimplemented { why, .. }) = raised else {
-        panic!("expected a named stop")
-    };
-    assert!(
-        why.contains("signal 10") && why.contains("more than one thread"),
-        "{why}"
+    // Signal aimed at the other thread stays queued until that thread runs.
+    let to_other = call(131, [PID, other_tid, 10, 0, 0, 0], &mut cpu, &mut mmu, &mut threads);
+    assert!(matches!(to_other, SvcAction::Continue));
+    assert_ne!(
+        cpu.regs.pc, 0x40_8000,
+        "other thread's signal must not hit current thread"
     );
+    // Signal aimed at the current thread delivers directly to its handler.
+    let raised = call(131, [PID, tid, 10, 0, 0, 0], &mut cpu, &mut mmu, &mut threads);
+    assert!(matches!(raised, SvcAction::Continue));
+    assert_eq!(cpu.regs.pc, 0x40_8000);
+    assert_eq!(cpu.regs.x[0], 10);
+}
+
+/// `mt_signals.elf`: per-thread signal masks (inherited on clone), per-thread `sigaltstack`
+/// (starts `SS_DISABLE` on new threads), `tgkill` delivery with `SI_TKILL` onto the target's own
+/// alternate stack, and process-directed `kill` delivered to the only unblocked thread with
+/// `SI_USER`. Expected output recorded from `qemu-aarch64` 8.2.2 on `x86_64` Linux (exit 0).
+#[test]
+fn multi_thread_signals_per_thread_masks_altstack_and_tgkill_match_linux() {
+    const MT_SIGNALS: &[u8] = include_bytes!("../../tests/linux-elf/bin/mt_signals.elf");
+    const WANT: &str = "\
+inherited_mask=ok\n\
+initial_altstack=disabled\n\
+tgkill_t1=ok\n\
+tgkill_t2=ok\n\
+kill_unblocked_t1=ok\n\
+wrong_delivery=0\n";
+    for tier in TIERS {
+        let (r, out) = go(MT_SIGNALS, &["mt_signals"], tier);
+        assert_eq!(r.stop, Stop::Exited(0), "{tier:?} default: {r:?}\n{out}");
+        assert_eq!(out, WANT, "{tier:?} default");
+        let mut cap = Capture::default();
+        let opts = Options {
+            tier,
+            seed: Some(42),
+            ..Options::default()
+        };
+        let r_seeded = run(MT_SIGNALS, &["mt_signals".to_string()], &opts, &mut cap, &mut |_| {});
+        let out_seeded = String::from_utf8_lossy(&cap.out).into_owned();
+        assert_eq!(
+            r_seeded.stop,
+            Stop::Exited(0),
+            "{tier:?} seed=42: {r_seeded:?}\n{out_seeded}"
+        );
+        assert_eq!(out_seeded, WANT, "{tier:?} seed=42");
+    }
 }
 
 /// With no handler, an exclusive that crosses a 16-byte block ends in SIGBUS (status 128 + 7), as on the Apple M3
@@ -1212,6 +1252,269 @@ fn pidfd_poll_reports_a_non_child_target_and_survives_its_reaping() {
         (1, 0x0011),
         "a reaped target keeps POLLIN and adds POLLHUP"
     );
+}
+
+#[test]
+fn waitid_p_pidfd_validates_fd_nonblock_and_reaps() {
+    use super::syscalls::{
+        EAGAIN, EBADF, ECHILD, EINVAL, Outcome, PIDFD_NONBLOCK, Process, SYS_WAITID, WEXITED, WNOHANG, WNOWAIT,
+    };
+    use crate::mmu::{Memory, Permission};
+    const P_PIDFD: u64 = 3;
+    let mut proc = Process::new(0x10_0000);
+    let mut mem = Memory::new();
+    mem.map_range(0x1000, 0x1000, Permission::READ_WRITE);
+    let mut out = Capture::default();
+    let info = 0x1000u64;
+    let mut waitid = |proc: &mut Process, id: u64, options: u32, mem: &mut Memory| {
+        proc.dispatch(SYS_WAITID, [P_PIDFD, id, info, u64::from(options), 0, 0], mem, &mut out)
+    };
+    // negative fd is EINVAL; closed fd and non-pidfd (stdout = 1) are EBADF
+    assert_eq!(
+        waitid(&mut proc, u64::from(u32::MAX), WEXITED, &mut mem),
+        Outcome::Return(-EINVAL)
+    );
+    assert_eq!(waitid(&mut proc, 99, WEXITED, &mut mem), Outcome::Return(-EBADF));
+    assert_eq!(waitid(&mut proc, 1, WEXITED, &mut mem), Outcome::Return(-EBADF));
+    // pidfd to self / non-child is ECHILD
+    let self_fd = proc.alloc_pidfd(proc.pid, 0).unwrap();
+    assert_eq!(
+        waitid(&mut proc, u64::from(self_fd), WEXITED, &mut mem),
+        Outcome::Return(-ECHILD)
+    );
+
+    // blocking pidfd on a running child waits; WNOHANG zeroes siginfo and returns 0
+    proc.add_child(7, 17);
+    let fd_blk = proc.alloc_pidfd(7, 0).unwrap();
+    let fd_nb = proc.alloc_pidfd(7, PIDFD_NONBLOCK).unwrap();
+    assert_eq!(
+        waitid(&mut proc, u64::from(fd_blk), WEXITED, &mut mem),
+        Outcome::WaitForChild
+    );
+    mem.write_u32(info, 0xffff_ffff).unwrap();
+    assert_eq!(
+        waitid(&mut proc, u64::from(fd_blk), WEXITED | WNOHANG, &mut mem),
+        Outcome::Return(0)
+    );
+    assert_eq!(mem.read_u32(info).unwrap(), 0);
+    // PIDFD_NONBLOCK without WNOHANG zeroes siginfo and returns EAGAIN (matching Linux 6.18.65)
+    mem.write_u32(info, 0xffff_ffff).unwrap();
+    assert_eq!(
+        waitid(&mut proc, u64::from(fd_nb), WEXITED, &mut mem),
+        Outcome::Return(-EAGAIN)
+    );
+    assert_eq!(mem.read_u32(info).unwrap(), 0);
+    // PIDFD_NONBLOCK with WNOHANG returns 0
+    assert_eq!(
+        waitid(&mut proc, u64::from(fd_nb), WEXITED | WNOHANG, &mut mem),
+        Outcome::Return(0)
+    );
+
+    // WNOWAIT reports the exited child without reaping it; second call reaps; third is ECHILD
+    proc.record_child_exit(7, 42 << 8);
+    assert_eq!(
+        waitid(&mut proc, u64::from(fd_blk), WEXITED | WNOWAIT, &mut mem),
+        Outcome::Return(0)
+    );
+    assert_eq!(mem.read_u32(info).unwrap(), 17); // SIGCHLD
+    assert_eq!(mem.read_u32(info + 8).unwrap(), 1); // CLD_EXITED
+    assert_eq!(mem.read_u32(info + 16).unwrap(), 7);
+    assert_eq!(mem.read_u32(info + 24).unwrap(), 42);
+    assert_eq!(
+        waitid(&mut proc, u64::from(fd_nb), WEXITED, &mut mem),
+        Outcome::Return(0)
+    );
+    assert_eq!(
+        waitid(&mut proc, u64::from(fd_blk), WEXITED, &mut mem),
+        Outcome::Return(-ECHILD)
+    );
+}
+
+#[test]
+fn pidfd_send_signal_matches_linux_error_order_and_siginfo() {
+    use super::syscalls::{EBADF, EFAULT, EINVAL, EPERM, Outcome, Process, SYS_PIDFD_SEND_SIGNAL};
+    use crate::mmu::{Memory, Permission};
+    let mut proc = Process::new(0x10_0000);
+    let mut mem = Memory::new();
+    mem.map_range(0x1000, 0x1000, Permission::READ_WRITE);
+    let mut out = Capture::default();
+    let self_fd = proc.alloc_pidfd(proc.pid, 0).unwrap();
+    let other_fd = proc.alloc_pidfd(77, 0).unwrap();
+    let mut send = |proc: &mut Process, fd: u64, sig: u64, infop: u64, flags: u64, mem: &mut Memory| {
+        proc.dispatch(SYS_PIDFD_SEND_SIGNAL, [fd, sig, infop, flags, 0, 0], mem, &mut out)
+    };
+    // flags checked before fd; fd checked before sig; info checked even when sig == 0
+    assert_eq!(send(&mut proc, 99, 999, 0, 1, &mut mem), Outcome::Return(-EINVAL));
+    assert_eq!(send(&mut proc, 99, 999, 0, 0, &mut mem), Outcome::Return(-EBADF));
+    assert_eq!(
+        send(&mut proc, u64::from(u32::MAX), 0, 0, 0, &mut mem),
+        Outcome::Return(-EBADF)
+    );
+    assert_eq!(send(&mut proc, 1, 0, 0, 0, &mut mem), Outcome::Return(-EBADF));
+    assert_eq!(
+        send(&mut proc, u64::from(self_fd), 65, 0, 0, &mut mem),
+        Outcome::Return(-EINVAL)
+    );
+    assert_eq!(
+        send(&mut proc, u64::from(self_fd), u64::from(u32::MAX), 0, 0, &mut mem),
+        Outcome::Return(-EINVAL)
+    );
+    assert_eq!(
+        send(&mut proc, u64::from(self_fd), 0, 0x9000, 0, &mut mem),
+        Outcome::Return(-EFAULT)
+    );
+    assert_eq!(
+        send(&mut proc, u64::from(self_fd), 0, 0, 0, &mut mem),
+        Outcome::Return(0)
+    );
+    // si_code >= 0 or SI_TKILL (-6) refused for another process
+    mem.write_bytes(0x1000, &[0u8; 128]).unwrap();
+    mem.write_u32(0x1008, (-6i32) as u32).unwrap();
+    assert_eq!(
+        send(&mut proc, u64::from(other_fd), 15, 0x1000, 0, &mut mem),
+        Outcome::Return(-EPERM)
+    );
+    mem.write_u32(0x1008, 1).unwrap();
+    assert_eq!(
+        send(&mut proc, u64::from(other_fd), 15, 0x1000, 0, &mut mem),
+        Outcome::Return(-EPERM)
+    );
+
+    // null info synthesizes SI_USER with caller pid and uid 1000
+    let kill = send(&mut proc, u64::from(other_fd), 15, 0, 0, &mut mem);
+    let Outcome::Kill { pid, sig, info } = kill else {
+        panic!("expected Outcome::Kill, got {kill:?}")
+    };
+    let info = info.expect("synthesised SI_USER info");
+    assert_eq!((pid, sig), (77, 15));
+    assert_eq!(i32::from_le_bytes(info[0..4].try_into().unwrap()), 15);
+    assert_eq!(i32::from_le_bytes(info[8..12].try_into().unwrap()), 0);
+    assert_eq!(u32::from_le_bytes(info[16..20].try_into().unwrap()), proc.pid);
+    assert_eq!(u32::from_le_bytes(info[20..24].try_into().unwrap()), 1000);
+
+    // SI_QUEUE (-1) forwards custom si_value with si_signo overwritten to sig
+    mem.write_bytes(0x1000, &[0u8; 128]).unwrap();
+    mem.write_u32(0x1000, 99).unwrap();
+    mem.write_u32(0x1008, (-1i32) as u32).unwrap();
+    mem.write_u64(0x1018, 0x1234_5678).unwrap();
+    let queued = send(&mut proc, u64::from(other_fd), 10, 0x1000, 0, &mut mem);
+    let Outcome::Kill { pid, sig, info } = queued else {
+        panic!("expected Outcome::Kill, got {queued:?}")
+    };
+    let info = info.expect("forwarded SI_QUEUE info");
+    assert_eq!((pid, sig), (77, 10));
+    assert_eq!(i32::from_le_bytes(info[0..4].try_into().unwrap()), 10);
+    assert_eq!(u64::from_le_bytes(info[24..32].try_into().unwrap()), 0x1234_5678);
+
+    // sig 0 probe on another process reaches the runner as Outcome::Kill { sig: 0 }
+    assert!(matches!(
+        send(&mut proc, u64::from(other_fd), 0, 0, 0, &mut mem),
+        Outcome::Kill { pid: 77, sig: 0, .. }
+    ));
+}
+
+#[test]
+fn pidfd_waitid_and_send_signal_work_across_fork_on_every_tier() {
+    let mut g = GuestAsm::new();
+    let fds = g.scratch(8);
+    let byte = g.scratch(4);
+    let info = g.scratch(128);
+    // pipe2(fds, 0)
+    g.addr(0, fds);
+    g.zero(1);
+    g.syscall(59);
+    g.expect_zero(0, 1);
+    // fork: clone(SIGCHLD)
+    g.movz(0, 0x11);
+    for reg in 1..=4 {
+        g.zero(reg);
+    }
+    g.syscall(220);
+    let to_child = g.branch_if_zero(0);
+
+    // parent: save child pid in x19
+    g.mov(19, 0);
+    // pidfd_open(child, PIDFD_NONBLOCK=0x800) -> x20
+    g.mov(0, 19);
+    g.movz(1, 0x800);
+    g.syscall(434);
+    g.mov(20, 0);
+    // write sentinel 0x5555 into info[0], then waitid(P_PIDFD=3, pidfd, info, WEXITED=4, 0) -> -EAGAIN (-11)
+    g.addr(11, info);
+    g.movz(9, 0x5555);
+    g.str_w(9, 11);
+    g.movz(0, 3);
+    g.mov(1, 20);
+    g.mov(2, 11);
+    g.movz(3, 4);
+    g.zero(4);
+    g.syscall(95);
+    // x10 = -11 (movn x10, #10); check x0 == -11
+    g.word(0x9280_014A);
+    g.word(0xCA0A_0009); // eor x9, x0, x10
+    g.expect_zero(9, 2);
+    // info[0] was zeroed by waitid(P_PIDFD) with PIDFD_NONBLOCK
+    g.ldr_w(9, 11);
+    g.expect_zero(9, 3);
+    // pidfd_send_signal(pidfd, SIGTERM=15, 0, 0) -> 0
+    g.mov(0, 20);
+    g.movz(1, 15);
+    g.zero(2);
+    g.zero(3);
+    g.syscall(424);
+    g.expect_zero(0, 4);
+    // reap child via waitid(P_PIDFD=3, pidfd, info, WEXITED=4, 0) -> 0
+    g.movz(0, 3);
+    g.mov(1, 20);
+    g.mov(2, 11);
+    g.movz(3, 4);
+    g.zero(4);
+    g.syscall(95);
+    g.expect_zero(0, 5);
+    // check si_signo=17, si_code=2 (CLD_KILLED), si_pid=child, si_status=15 (SIGTERM)
+    g.ldr_w(9, 11);
+    g.movz(10, 17);
+    g.eor_w(9, 10);
+    g.expect_zero(9, 6);
+    g.word(0xB940_0969); // ldr w9, [x11, #8]
+    g.movz(10, 2);
+    g.eor_w(9, 10);
+    g.expect_zero(9, 7);
+    g.word(0xB940_1169); // ldr w9, [x11, #16]
+    g.eor_w(9, 19);
+    g.expect_zero(9, 8);
+    g.word(0xB940_1969); // ldr w9, [x11, #24]
+    g.movz(10, 15);
+    g.eor_w(9, 10);
+    g.expect_zero(9, 9);
+    // after reap: pidfd_send_signal(pidfd, 0, 0, 0) -> -ESRCH (-3)
+    g.mov(0, 20);
+    g.zero(1);
+    g.zero(2);
+    g.zero(3);
+    g.syscall(424);
+    g.word(0x9280_004A); // movn x10, #2 (-3)
+    g.word(0xCA0A_0009); // eor x9, x0, x10
+    g.expect_zero(9, 10);
+    g.movz(0, 0);
+    g.syscall(93);
+
+    // child: block in read(fds[0], byte, 1) until SIGTERM terminates it
+    let child = g.code.len();
+    g.patch_branch(to_child, child);
+    g.addr(11, fds);
+    g.ldr_w(0, 11);
+    g.addr(1, byte);
+    g.movz(2, 1);
+    g.syscall(63);
+    g.movz(0, 99);
+    g.syscall(93);
+
+    let elf = g.elf();
+    for tier in TIERS {
+        let (r, out) = go(&elf, &["pidfd"], tier);
+        assert_eq!(r.stop, Stop::Exited(0), "{tier:?}: {r:?}\n{out}");
+    }
 }
 
 /// `epoll` follows the same pidfd state: nothing while the target runs, `EPOLLIN` once it exits
@@ -4613,7 +4916,7 @@ fn tgkill_abort_sequence_ends_the_guest_with_status_134() {
     mem.map_range(0x8000, 0x8000, Permission::READ_WRITE);
     let mut cpu = crate::cpu::Cpu::new();
     cpu.regs.sp = 0x1_0000;
-    assert_eq!(proc.deliver_raised(&mut cpu, &mut mem, true), None);
+    assert_eq!(proc.deliver_raised(&mut cpu, &mut mem), None);
     assert_eq!((cpu.regs.pc, cpu.regs.x[0]), (0x4000, 6), "in the handler");
 }
 
@@ -8691,6 +8994,7 @@ fn a_native_run_reports_tier_nce_and_no_instruction_count() {
         },
         insns_native: None,
         insns_fallback: None,
+        tier4_fallback_hist: None,
     };
     let report = native.to_run_report(CpuTier::Native);
     assert_eq!(
@@ -10193,7 +10497,7 @@ fn kill_targets_the_only_process_with_linux_errnos_and_si_user() {
     assert_eq!(sys!(135, 1, 0x2100, 0, 8), 0);
     let deliver = |proc: &mut super::syscalls::Process, mem: &mut crate::mmu::Memory, cpu: &mut crate::cpu::Cpu| {
         cpu.regs.sp = 0x10000;
-        assert_eq!(proc.deliver_raised(cpu, mem, true), None);
+        assert_eq!(proc.deliver_raised(cpu, mem), None);
         let info = cpu.regs.read_x(1);
         (
             cpu.regs.pc,
@@ -10205,7 +10509,7 @@ fn kill_targets_the_only_process_with_linux_errnos_and_si_user() {
     // the handler's mask holds SIGUSR1 until sigreturn: lift it, as the return would
     assert_eq!(sys!(135, 1, 0x2100, 0, 8), 0);
     cpu.regs.pc = 0;
-    assert_eq!(proc.deliver_raised(&mut cpu, &mut mem, true), None);
+    assert_eq!(proc.deliver_raised(&mut cpu, &mut mem), None);
     assert_eq!(
         cpu.regs.pc, 0,
         "a standard signal sent twice while blocked is delivered once"
@@ -10736,7 +11040,7 @@ fn write_siginfo(mem: &mut crate::mmu::Memory, at: u64, code: i32, value: u64) {
 fn take_queued(proc: &mut super::syscalls::Process, mem: &mut crate::mmu::Memory) -> Option<(u32, i32, u32, u32, u64)> {
     let mut cpu = crate::cpu::Cpu::new();
     cpu.regs.sp = 0x10000;
-    assert_eq!(proc.deliver_raised(&mut cpu, mem, true), None);
+    assert_eq!(proc.deliver_raised(&mut cpu, mem), None);
     if cpu.regs.pc == 0 {
         return None;
     }
@@ -10860,14 +11164,13 @@ fn rt_sigqueueinfo_delivers_the_callers_siginfo_and_queues_realtime_signals() {
         Outcome::Unimplemented(_)
     ));
 
-    // more than one thread: the existing stop
+    // delivery now works with more than one thread registered
     proc.signal_mask = 0;
+    proc.register_thread(2);
     let mut cpu = crate::cpu::Cpu::new();
     cpu.regs.sp = 0x10000;
-    assert!(matches!(
-        proc.deliver_raised(&mut cpu, &mut mem, false),
-        Some(Outcome::Unimplemented(_))
-    ));
+    assert_eq!(proc.deliver_raised(&mut cpu, &mut mem), None);
+    assert_eq!(cpu.regs.pc, 0x5000);
 }
 
 /// `rt_sigaction` that leaves a signal ignored (`SIG_IGN`, or `SIG_DFL` where the default action is ignore) drops what
@@ -12350,4 +12653,152 @@ fn setpgid_of_a_child_or_into_another_group_stops_unimplemented() {
         panic!("joining another group must stop unimplemented");
     };
     assert!(why.contains("process group 77"), "{why}");
+}
+
+#[test]
+fn mlock_family_validates_flags_and_ranges() {
+    use super::syscalls::{
+        EINVAL, ENOMEM, Outcome, Process, SYS_MLOCK, SYS_MLOCK2, SYS_MLOCKALL, SYS_MUNLOCK, SYS_MUNLOCKALL,
+    };
+    use crate::mmu::{Memory, Permission};
+
+    let mut proc = Process::new(0x10_0000);
+    let mut mem = Memory::new();
+    mem.map_range(0x1_0000, 0x2000, Permission::READ_WRITE);
+    let mut out = Capture::default();
+    let mut call = |proc: &mut Process, mem: &mut Memory, nr: u64, args: [u64; 6]| -> i64 {
+        match proc.dispatch(nr, args, mem, &mut out) {
+            Outcome::Return(v) => v,
+            other => panic!("unexpected outcome for syscall {nr}: {other:?}"),
+        }
+    };
+
+    // Mapped aligned and unaligned ranges succeed for mlock/munlock.
+    assert_eq!(call(&mut proc, &mut mem, SYS_MLOCK, [0x1_0000, 0x2000, 0, 0, 0, 0]), 0);
+    assert_eq!(call(&mut proc, &mut mem, SYS_MLOCK, [0x1_0011, 0x10, 0, 0, 0, 0]), 0);
+    assert_eq!(call(&mut proc, &mut mem, SYS_MUNLOCK, [0x1_0011, 0x10, 0, 0, 0, 0]), 0);
+
+    // Zero length succeeds even on an unmapped address when flags are valid.
+    assert_eq!(call(&mut proc, &mut mem, SYS_MLOCK, [0x1_0000, 0, 0, 0, 0, 0]), 0);
+    assert_eq!(call(&mut proc, &mut mem, SYS_MLOCK, [0x9_0000, 0, 0, 0, 0, 0]), 0);
+    assert_eq!(call(&mut proc, &mut mem, SYS_MUNLOCK, [0x9_0000, 0, 0, 0, 0, 0]), 0);
+
+    // Unmapped, partially mapped, and overflowing ranges.
+    assert_eq!(
+        call(&mut proc, &mut mem, SYS_MLOCK, [0x9_0000, 0x1000, 0, 0, 0, 0]),
+        -ENOMEM
+    );
+    assert_eq!(
+        call(&mut proc, &mut mem, SYS_MUNLOCK, [0x9_0000, 0x1000, 0, 0, 0, 0]),
+        -ENOMEM
+    );
+    assert_eq!(
+        call(&mut proc, &mut mem, SYS_MLOCK, [0x1_1000, 0x2000, 0, 0, 0, 0]),
+        -ENOMEM
+    );
+    assert_eq!(
+        call(&mut proc, &mut mem, SYS_MLOCK, [u64::MAX - 0xfff, 0x2000, 0, 0, 0, 0]),
+        -EINVAL
+    );
+
+    // mlock2 flags (0 and MLOCK_ONFAULT=1 valid; unknown flag rejected even for len == 0).
+    assert_eq!(call(&mut proc, &mut mem, SYS_MLOCK2, [0x1_0000, 0x1000, 0, 0, 0, 0]), 0);
+    assert_eq!(call(&mut proc, &mut mem, SYS_MLOCK2, [0x1_0000, 0x1000, 1, 0, 0, 0]), 0);
+    assert_eq!(
+        call(&mut proc, &mut mem, SYS_MLOCK2, [0x1_0000, 0x1000, 2, 0, 0, 0]),
+        -EINVAL
+    );
+    assert_eq!(
+        call(&mut proc, &mut mem, SYS_MLOCK2, [0x9_0000, 0, 2, 0, 0, 0]),
+        -EINVAL
+    );
+    assert_eq!(
+        call(&mut proc, &mut mem, SYS_MLOCK2, [0x9_0000, 0x1000, 1, 0, 0, 0]),
+        -ENOMEM
+    );
+
+    // mlockall valid combinations (1,2,3,5,6,7) and rejected flags (0, 4 alone, 8).
+    for ok_flags in [1u64, 2, 3, 5, 6, 7] {
+        assert_eq!(
+            call(&mut proc, &mut mem, SYS_MLOCKALL, [ok_flags, 0, 0, 0, 0, 0]),
+            0,
+            "mlockall({ok_flags})"
+        );
+    }
+    for bad_flags in [0u64, 4, 8] {
+        assert_eq!(
+            call(&mut proc, &mut mem, SYS_MLOCKALL, [bad_flags, 0, 0, 0, 0, 0]),
+            -EINVAL,
+            "mlockall({bad_flags})"
+        );
+    }
+    assert_eq!(call(&mut proc, &mut mem, SYS_MUNLOCKALL, [0; 6]), 0);
+}
+
+#[test]
+fn mlock_family_runs_on_every_tier() {
+    let code = [
+        // mlock(0x400000, 0x1000) == 0
+        0xD2A0_0800,
+        0xD282_0001,
+        0xD280_1C88,
+        0xD400_0001,
+        0xB500_0360,
+        // mlock2(0x400000, 0x1000, MLOCK_ONFAULT=1) == 0
+        0xD2A0_0800,
+        0xD282_0001,
+        0xD280_0022,
+        0xD280_2388,
+        0xD400_0001,
+        0xB500_0300,
+        // munlock(0x400000, 0x1000) == 0
+        0xD2A0_0800,
+        0xD282_0001,
+        0xD280_1CA8,
+        0xD400_0001,
+        0xB500_02C0,
+        // mlockall(MCL_CURRENT=1) == 0
+        0xD280_0020,
+        0xD280_1CC8,
+        0xD400_0001,
+        0xB500_02A0,
+        // munlockall() == 0
+        0xD280_1CE8,
+        0xD400_0001,
+        0xB500_02A0,
+        // mlockall(0) == -EINVAL (-22)
+        0xD280_0000,
+        0xD280_1CC8,
+        0xD400_0001,
+        0xB100_581F,
+        0x5400_0261,
+        // exit(0)
+        0xD280_0000,
+        0xD280_0BA8,
+        0xD400_0001,
+        // fail1..fail6 -> exit(1..6)
+        0xD280_0020,
+        0xD280_0BA8,
+        0xD400_0001,
+        0xD280_0040,
+        0xD280_0BA8,
+        0xD400_0001,
+        0xD280_0060,
+        0xD280_0BA8,
+        0xD400_0001,
+        0xD280_0080,
+        0xD280_0BA8,
+        0xD400_0001,
+        0xD280_00A0,
+        0xD280_0BA8,
+        0xD400_0001,
+        0xD280_00C0,
+        0xD280_0BA8,
+        0xD400_0001,
+    ];
+    let elf = tiny_elf(&code);
+    for tier in TIERS {
+        let (r, _) = go(&elf, &["mlock"], tier);
+        assert_eq!(r.stop, Stop::Exited(0), "mlock on {tier:?}: {r:?}");
+    }
 }

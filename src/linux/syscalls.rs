@@ -192,8 +192,18 @@ pub const SYS_MMAP: u64 = 222;
 pub const SYS_FADVISE64: u64 = 223;
 pub const SYS_MPROTECT: u64 = 226;
 pub const SYS_MINCORE: u64 = 232;
+pub const SYS_MLOCK: u64 = 228;
+pub const SYS_MUNLOCK: u64 = 229;
+pub const SYS_MLOCKALL: u64 = 230;
+pub const SYS_MUNLOCKALL: u64 = 231;
+pub const SYS_MLOCK2: u64 = 284;
+const MLOCK_ONFAULT: u64 = 1;
+const MCL_CURRENT: u64 = 1;
+const MCL_FUTURE: u64 = 2;
+const MCL_ONFAULT: u64 = 4;
 pub const SYS_CLONE3: u64 = 435;
 pub const SYS_PIDFD_OPEN: u64 = 434;
+pub const SYS_PIDFD_SEND_SIGNAL: u64 = 424;
 /// `pidfd_open`'s only flag (Linux 5.10): the pidfd is opened non-blocking, as `O_NONBLOCK`.
 pub(super) const PIDFD_NONBLOCK: u32 = O_NONBLOCK;
 pub const SYS_WAIT4: u64 = 260;
@@ -818,6 +828,10 @@ pub struct Process {
     pub(super) signals: Vec<PendingSignal>,
     /// `[ss_sp, ss_flags, ss_size]` as `sigaltstack` stored them; a disabled stack is `[0, SS_DISABLE, 0]`.
     pub(super) alt_stack: [u64; 3],
+    /// Tid owning `signal_mask` and `alt_stack` (the currently running guest thread).
+    pub(super) current_tid: u32,
+    /// Saved `(signal_mask, alt_stack)` for live non-current threads of this process.
+    pub(super) thread_sigstate: BTreeMap<u32, (u64, [u64; 3])>,
     /// The guest's `sp` at the system call being handled, which `sigaltstack` needs to tell whether the guest is on the alternate stack.
     pub(super) cur_sp: u64,
     pub(super) sigactions: [[u8; 32]; 65],
@@ -1100,6 +1114,8 @@ impl Process {
             signal_mask: 0,
             signals: Vec::new(),
             alt_stack: [0, 2, 0],
+            current_tid: PID as u32,
+            thread_sigstate: BTreeMap::new(),
             cur_sp: 0,
             started: Instant::now(),
             deterministic_ticks: None,
@@ -2075,6 +2091,8 @@ impl Process {
         child.child_subreaper = false;
         child.children.clear();
         child.signals.clear();
+        child.current_tid = pid;
+        child.thread_sigstate.clear();
         child.itimer = None;
         let inherited: Vec<u64> = child.files.values().map(|f| f.desc).collect();
         for desc in inherited {
@@ -2115,6 +2133,8 @@ impl Process {
         }
         self.signals.clear();
         self.alt_stack = [0, 2, 0];
+        self.current_tid = self.pid;
+        self.thread_sigstate.clear();
         self.cur_sp = 0;
         self.wait_timed = false;
         self.wait_expired = false;
@@ -2230,7 +2250,7 @@ impl Process {
     }
 
     /// The pidfd target behind `fd`, if `fd` is a pidfd.
-    fn pidfd_target(&self, fd: u64) -> Option<u32> {
+    pub(super) fn pidfd_target(&self, fd: u64) -> Option<u32> {
         let fd = u32::try_from(fd).ok()?;
         match self.file_of(fd)?.kind {
             FileKind::PidFd(pid) => Some(pid),
@@ -2525,9 +2545,10 @@ impl Process {
     /// `siginfo_t`, reaping it unless `WNOWAIT`. Only exits are events in this model, so only `WEXITED` can
     /// report anything; `WSTOPPED`/`WCONTINUED` are accepted as Linux accepts them but never match, since
     /// no stopped or continued state exists (as `wait4`'s `WUNTRACED`/`WCONTINUED`). With `WNOHANG` and
-    /// nothing waitable, `infop` is zeroed (POSIX requires `si_signo`/`si_pid` to read 0) and 0 returned.
-    /// A null `infop` is accepted, as Linux accepts it (its man page lists it as a bug); a non-null one
-    /// that cannot take the 128 bytes is `EFAULT`.
+    /// nothing waitable, `infop` is zeroed (POSIX requires `si_signo`/`si_pid` to read 0) and 0 returned;
+    /// for `P_PIDFD` with a `PIDFD_NONBLOCK` descriptor and a running child, `infop` is likewise zeroed
+    /// and `EAGAIN` returned (matching Linux 6.18.65). A null `infop` is accepted, as Linux accepts it
+    /// (its man page lists it as a bug); a non-null one that cannot take the 128 bytes is `EFAULT`.
     /// A `P_PID` id of 0 or less, or a negative `P_PGID`/`P_PIDFD` id, is `EINVAL` before any child lookup,
     /// as Linux's `kernel_waitid_prepare` checks (`P_PGID` 0 means the caller's group). `P_ALL` only
     /// ignores the id: the `__WCLONE`/`__WALL` child filter still applies, as `kernel/exit.c`'s
@@ -2555,10 +2576,17 @@ impl Process {
         if (idtype == P_PID && id <= 0) || ((idtype == P_PGID || idtype == P_PIDFD) && id < 0) {
             return Outcome::Return(-EINVAL);
         }
-        if idtype == P_PIDFD {
-            // pidfds exist (see `pidfd_open`), but `waitid(P_PIDFD)` is not supported: EBADF
-            return Outcome::Return(-EBADF);
-        }
+        let (target_pid, pidfd_nonblock) = if idtype == P_PIDFD {
+            let Some(file) = self.file_of(id as u32) else {
+                return Outcome::Return(-EBADF);
+            };
+            let FileKind::PidFd(pid) = file.kind else {
+                return Outcome::Return(-EBADF);
+            };
+            (Some(pid), file.flags & PIDFD_NONBLOCK != 0)
+        } else {
+            (None, false)
+        };
         let mypid = i64::from(self.pid);
         // There are no real process groups: `getpgid` reports the caller's pid and a forked child
         // inherits that group, so P_PGID matches every child for id 0 (the caller's group) or the
@@ -2568,7 +2596,8 @@ impl Process {
                 P_ALL => true,
                 P_PID => i64::from(c.pid) == id,
                 P_PGID => id == 0 || id == mypid,
-                _ => false, // P_PIDFD was answered above
+                P_PIDFD => target_pid == Some(c.pid),
+                _ => false,
             };
             id_matches && clone_child_matches(c, options)
         };
@@ -2582,6 +2611,12 @@ impl Process {
         };
         let Some((child_pid, child_status)) = exited else {
             if options & WNOHANG == 0 {
+                if pidfd_nonblock {
+                    if infop != 0 && mmu.write_bytes(infop, &[0u8; SIGINFO_SIZE]).is_err() {
+                        return Outcome::Return(-EFAULT);
+                    }
+                    return Outcome::Return(-EAGAIN);
+                }
                 return Outcome::WaitForChild;
             }
             if infop != 0 && mmu.write_bytes(infop, &[0u8; SIGINFO_SIZE]).is_err() {
@@ -2960,6 +2995,11 @@ impl Process {
             // madvise(2): MADV_DONTNEED zeroes private anonymous pages; other advice values are no-ops.
             SYS_MADVISE => self.sys_madvise(a[0], a[1], a[2], mmu),
             SYS_MINCORE => self.sys_mincore(a[0], a[1], a[2], mmu),
+            // mlock family: no swap exists, so validate flags/range coverage and succeed as no-ops (#1079).
+            SYS_MLOCK | SYS_MUNLOCK => self.sys_mlock(a[0], a[1], 0, mmu),
+            SYS_MLOCK2 => self.sys_mlock(a[0], a[1], a[2], mmu),
+            SYS_MLOCKALL => sys_mlockall(a[0]),
+            SYS_MUNLOCKALL => 0,
             SYS_FADVISE64 => self.sys_fadvise64(a[0], a[1], a[2], a[3]),
             SYS_GETGID | SYS_GETEGID => GID as i64,
             278 => self.sys_getrandom(a[0], a[1], a[2], mmu),
@@ -3011,6 +3051,7 @@ impl Process {
             SYS_SCHED_SETAFFINITY => sys_sched_setaffinity(a[0], a[1], a[2], mmu),
             SYS_SCHED_GETAFFINITY => sys_sched_getaffinity(a[0], a[1], a[2], mmu),
             SYS_GETCPU => sys_getcpu(a[0], a[1], a[2], mmu),
+            SYS_PIDFD_SEND_SIGNAL => return self.sys_pidfd_send_signal(a, mmu),
             SYS_PIDFD_OPEN => {
                 return Outcome::PidFdOpen {
                     pid: a[0] as u32,
@@ -6940,6 +6981,29 @@ impl Process {
         }
     }
 
+    /// `mlock`, `munlock`, and `mlock2`: validate flags and page-rounded range coverage as a no-op
+    /// (the emulator has no swap and does not enforce `RLIMIT_MEMLOCK`).
+    fn sys_mlock(&self, addr: u64, len: u64, flags: u64, mmu: &Memory) -> i64 {
+        if flags & !MLOCK_ONFAULT != 0 {
+            return -EINVAL;
+        }
+        if len == 0 {
+            return 0;
+        }
+        let start = addr & !(PAGE - 1);
+        let off = addr & (PAGE - 1);
+        let Some(with_off) = len.checked_add(off) else {
+            return -EINVAL;
+        };
+        let Some(aligned) = with_off.checked_add(PAGE - 1).map(|v| v & !(PAGE - 1)) else {
+            return -EINVAL;
+        };
+        let Some(end) = start.checked_add(aligned) else {
+            return -EINVAL;
+        };
+        if self.covered(start, end, mmu) { 0 } else { -ENOMEM }
+    }
+
     /// `mprotect` adding `PROT_WRITE` to shared pages: stops if their file has another mapping.
     fn allow_shared_stores(&mut self, addr: u64, len: u64) -> Result<(), String> {
         for (_, page) in self.shared_pages.range_mut(addr..addr.saturating_add(len)) {
@@ -7910,6 +7974,15 @@ fn write_rlimit(ptr: u64, (cur, max): (u64, u64), mmu: &mut Memory) -> i64 {
     }
 }
 
+/// `mlockall(flags)`: validates Linux's flag rules as a no-op (no swap exists).
+fn sys_mlockall(flags: u64) -> i64 {
+    if flags == 0 || flags & !(MCL_CURRENT | MCL_FUTURE | MCL_ONFAULT) != 0 || flags == MCL_ONFAULT {
+        -EINVAL
+    } else {
+        0
+    }
+}
+
 /// AArch64 Linux name for a syscall number, for the unimplemented-syscall diagnosis only.
 /// A name here does not mean the call is implemented. Numbers follow Linux's generic syscall table
 /// (`common` and `64`, plus `renameat`, `rlimit` and `memfd_secret`).
@@ -8045,6 +8118,9 @@ pub fn syscall_name(nr: u64) -> Option<&'static str> {
         226 => "mprotect",
         227 => "msync",
         228 => "mlock",
+        229 => "munlock",
+        230 => "mlockall",
+        231 => "munlockall",
         232 => "mincore",
         233 => "madvise",
         235 => "mbind",
@@ -8066,6 +8142,7 @@ pub fn syscall_name(nr: u64) -> Option<&'static str> {
         285 => "copy_file_range",
         291 => "statx",
         293 => "rseq",
+        424 => "pidfd_send_signal",
         425 => "io_uring_setup",
         426 => "io_uring_enter",
         427 => "io_uring_register",

@@ -8,7 +8,7 @@ use super::syscalls::{
     PIDFD_NONBLOCK, Process, RWF_NOWAIT, SYS_CLOCK_NANOSLEEP, SYS_EPOLL_PWAIT, SYS_FLOCK, SYS_NANOSLEEP, SYS_PREADV2,
     SYS_PSELECT6, SYS_READ, SYS_READV, SYS_SCHED_YIELD, SYS_WAIT4, SYS_WAITID, WNOHANG,
 };
-use super::threads::{SYS_TGKILL, SYS_TKILL, Step, Threads};
+use super::threads::{Step, Threads};
 use crate::cpu::tier2_jit::BlockExit;
 use crate::cpu::{Cpu, CpuEngine, CpuError, CpuRegisters, CpuTier, StepResult};
 use crate::mmu::{Memory, MmuHandle};
@@ -147,6 +147,8 @@ pub struct Report {
     /// Tier-4's instruction mix; `None` unless Tier-4 ran.
     pub insns_native: Option<u64>,
     pub insns_fallback: Option<u64>,
+    /// Tier-4's per-reason fallback histogram; `Some` only when `OUNCE_TIER4_FALLBACK_HIST=1` is set.
+    pub tier4_fallback_hist: Option<Vec<(&'static str, u64, u64)>>,
 }
 
 impl Report {
@@ -228,6 +230,7 @@ fn fail(
         detail,
         insns_native: None,
         insns_fallback: None,
+        tier4_fallback_hist: None,
     }
 }
 
@@ -321,17 +324,16 @@ pub(super) fn handle_svc(
     if nr == 139 {
         return match proc.signal_return(cpu, mmu) {
             // the restored mask may unblock a signal the handler raised
-            Ok(()) => run_raised_handlers(pc, nr, cpu, mmu, proc, threads),
+            Ok(()) => run_raised_handlers(pc, nr, cpu, mmu, proc),
             Err(_) => SvcAction::Stop(SvcStop::BadSigreturn { pc }),
         };
     }
-    // signals are the process's: a tkill/tgkill aimed at any live thread goes to the process
-    // (129 `kill` and 138 `rt_sigqueueinfo` take a thread's id too, as on Linux)
-    if matches!(nr, SYS_TKILL | 129 | 138) && threads.is_live(args[0]) {
+    // `kill` (129) and `rt_sigqueueinfo` (138) accept a live thread id as naming the process;
+    // `tkill` (130) and `tgkill` (131) keep the target tid so signals reach that thread's queue.
+    if matches!(nr, 129 | 138) && threads.is_live(args[0]) {
         args[0] = u64::from(proc.pid);
-    } else if nr == SYS_TGKILL && threads.is_live(args[1]) {
-        args[1] = u64::from(proc.pid);
     }
+    let tid_before = threads.current_tid();
     let step = match guarded(|| threads.syscall(nr, args, cpu, mmu)) {
         Ok(s) => s,
         Err(why) => return SvcAction::Stop(SvcStop::Panic { nr, why }),
@@ -344,13 +346,25 @@ pub(super) fn handle_svc(
             }
             return match step {
                 Step::Return(v) => {
+                    if nr == 220 && v > 0 {
+                        proc.register_thread(v as u32);
+                    }
                     cpu.regs.write_x(0, v as u64);
-                    SvcAction::Continue
+                    run_raised_handlers(pc, nr, cpu, mmu, proc)
                 }
                 Step::ProcessExit(code) => SvcAction::Stop(SvcStop::Exited { code, pc }),
                 // every thread of this task is blocked: another task may still run
                 Step::Deadlock(why) => SvcAction::Blocked { pc, why },
-                Step::Switched | Step::NotMine => SvcAction::Continue,
+                Step::Switched => {
+                    let next_tid = threads.current_tid();
+                    if !threads.is_live(u64::from(tid_before)) {
+                        proc.retire_thread(tid_before, next_tid);
+                    } else {
+                        proc.switch_thread(next_tid);
+                    }
+                    run_raised_handlers(cpu.regs.pc, nr, cpu, mmu, proc)
+                }
+                Step::NotMine => SvcAction::Continue,
             };
         }
     }
@@ -384,6 +398,10 @@ pub(super) fn handle_svc(
         *syscalls -= 1;
         return match threads.block_on_io(cpu, selecting && proc.wait_timed) {
             Step::Deadlock(why) => SvcAction::Blocked { pc, why },
+            Step::Switched => {
+                proc.switch_thread(threads.current_tid());
+                run_raised_handlers(cpu.regs.pc, nr, cpu, mmu, proc)
+            }
             _ => SvcAction::Continue,
         };
     }
@@ -392,7 +410,7 @@ pub(super) fn handle_svc(
     match outcome {
         Outcome::Return(v) => {
             cpu.regs.write_x(0, v as u64);
-            run_raised_handlers(pc, nr, cpu, mmu, proc, threads)
+            run_raised_handlers(pc, nr, cpu, mmu, proc)
         }
         Outcome::Exit(code) => SvcAction::Stop(SvcStop::Exited { code, pc }),
         Outcome::Signalled(sig) => SvcAction::Stop(SvcStop::Signalled { sig, pc }),
@@ -402,6 +420,10 @@ pub(super) fn handle_svc(
             *syscalls -= 1;
             match threads.block_on_wait(cpu) {
                 Step::Deadlock(why) => SvcAction::Blocked { pc, why },
+                Step::Switched => {
+                    proc.switch_thread(threads.current_tid());
+                    run_raised_handlers(cpu.regs.pc, nr, cpu, mmu, proc)
+                }
                 _ => SvcAction::Continue,
             }
         }
@@ -423,16 +445,10 @@ pub(super) fn handle_svc(
     }
 }
 
-/// After a syscall, enters the guest handlers of any raised signal that is now pending and unblocked.
-fn run_raised_handlers(
-    pc: u64,
-    nr: u64,
-    cpu: &mut Cpu,
-    mmu: &mut Memory,
-    proc: &mut Process,
-    threads: &Threads,
-) -> SvcAction {
-    match proc.deliver_raised(cpu, mmu, threads.is_single()) {
+/// After a syscall or thread switch, enters the guest handlers of any raised signal eligible for
+/// the current thread.
+fn run_raised_handlers(pc: u64, nr: u64, cpu: &mut Cpu, mmu: &mut Memory, proc: &mut Process) -> SvcAction {
+    match proc.deliver_raised(cpu, mmu) {
         None => SvcAction::Continue,
         Some(Outcome::Exit(code)) => SvcAction::Stop(SvcStop::Exited { code, pc }),
         Some(Outcome::Signalled(sig)) => SvcAction::Stop(SvcStop::Signalled { sig, pc }),
@@ -505,6 +521,7 @@ fn svc_stop_report(
             detail: detail_at("clean_exit", pc, cpu),
             insns_native: None,
             insns_fallback: None,
+            tier4_fallback_hist: None,
         },
         // a signal death reports like any other end of the run: the shell status `128 + sig`
         SvcStop::Signalled { sig, pc } => Report {
@@ -515,6 +532,7 @@ fn svc_stop_report(
             detail: detail_at("clean_exit", pc, cpu),
             insns_native: None,
             insns_fallback: None,
+            tier4_fallback_hist: None,
         },
         SvcStop::Panic { nr, why } => {
             let why = format!("{why} in syscall {nr}");
@@ -686,6 +704,7 @@ fn native_run(
             },
             insns_native: None,
             insns_fallback: None,
+            tier4_fallback_hist: None,
         },
         Err(e) => {
             let (status, detail) = native_failure(&e);
@@ -1387,36 +1406,61 @@ fn run_traced(
             cpu.counter_ticks = cpu.counter_ticks.max(insns);
         }
         // an `alarm`/`setitimer` expiry is noticed between slices, system call or not
+        task.proc.switch_thread(task.threads.current_tid());
         task.proc.set_retired_instructions(insns);
-        if task.proc.itimer_due() {
+        let pending_action = if task.proc.itimer_due() {
             let outcome = task.proc.fire_itimer();
             // as on Linux, an interrupted exclusive sequence has to start again
             cpu.exclusive = None;
-            let action = match outcome {
-                Outcome::Return(0) => run_raised_handlers(
-                    cpu.regs.pc,
-                    103,
-                    &mut cpu,
-                    &mut task.mmu.borrow_mut(),
-                    &mut task.proc,
-                    &task.threads,
-                ),
+            Some(match outcome {
+                Outcome::Return(0) => {
+                    run_raised_handlers(cpu.regs.pc, 103, &mut cpu, &mut task.mmu.borrow_mut(), &mut task.proc)
+                }
                 Outcome::Exit(code) => SvcAction::Stop(SvcStop::Exited { code, pc: cpu.regs.pc }),
                 Outcome::Signalled(sig) => SvcAction::Stop(SvcStop::Signalled { sig, pc: cpu.regs.pc }),
                 other => SvcAction::Stop(SvcStop::Panic {
                     nr: 103,
                     why: format!("unexpected signal outcome {other:?}"),
                 }),
-            };
-            if let SvcAction::Stop(stop) = action {
-                break svc_stop_report(
-                    stop,
-                    Some(&cpu),
-                    Some(&*task.mmu.borrow()),
-                    engine_name,
-                    insns,
-                    syscalls,
-                );
+            })
+        } else if task.proc.has_deliverable_signal() {
+            cpu.exclusive = None;
+            Some(run_raised_handlers(
+                cpu.regs.pc,
+                0,
+                &mut cpu,
+                &mut task.mmu.borrow_mut(),
+                &mut task.proc,
+            ))
+        } else {
+            None
+        };
+        if let Some(SvcAction::Stop(stop)) = pending_action {
+            match stop {
+                SvcStop::Signalled { sig, pc } if !is_main => {
+                    let pid = tasks.exit_signalled(sig);
+                    if tasks.enter_runnable(&mut cpu) || tasks.expire_and_enter(&mut cpu) {
+                        continue;
+                    }
+                    break fail(
+                        format!("deadlock: child process {pid} was killed by signal {sig} and no other task can run"),
+                        EXIT_BUDGET,
+                        StopDetail::at("budget_exhausted", &cpu, pc),
+                        engine_name,
+                        insns,
+                        syscalls,
+                    );
+                }
+                stop => {
+                    break svc_stop_report(
+                        stop,
+                        Some(&cpu),
+                        Some(&*task.mmu.borrow()),
+                        engine_name,
+                        insns,
+                        syscalls,
+                    );
+                }
             }
         }
         let slice = task.threads.slice(opts.max_instructions - insns);
@@ -1491,8 +1535,9 @@ fn run_traced(
                         // a guest that polls for another process (`wait4` with `WNOHANG`, `sched_yield`,
                         // a sleep) lets it run: tasks otherwise switch only when one blocks or exits, so
                         // a poll loop would spin until the budget ran out with the child never running
-                        let polled = is_poll_for_other_task(nr, args, cpu.regs.read_x(0))
-                            && (nr != SYS_WAITID || waitid_found_nothing(&task.mmu.borrow(), args[2]));
+                        let ret = cpu.regs.read_x(0);
+                        let polled = is_poll_for_other_task(nr, args, ret)
+                            && (nr != SYS_WAITID || ret != 0 || waitid_found_nothing(&task.mmu.borrow(), args[2]));
                         if polled && task.threads.current_tid() == tid_before && tasks.other_task_runnable() {
                             tasks.switch_to_runnable(&mut cpu);
                         }
@@ -1703,6 +1748,7 @@ fn run_traced(
         report.insns_native = Some(native);
         report.insns_fallback = Some(fallback);
     }
+    report.tier4_fallback_hist = engine.tier4_fallback_histogram();
     report
 }
 
@@ -1715,7 +1761,9 @@ fn run_traced(
 fn is_poll_for_other_task(nr: u64, args: [u64; 4], result: u64) -> bool {
     match nr {
         SYS_WAIT4 => args[2] & u64::from(WNOHANG) != 0 && result == 0,
-        SYS_WAITID => args[3] & u64::from(WNOHANG) != 0 && result == 0,
+        SYS_WAITID => {
+            (args[3] & u64::from(WNOHANG) != 0 && result == 0) || (args[0] as u32 == 3 && result == (-EAGAIN) as u64)
+        }
         SYS_SCHED_YIELD | SYS_NANOSLEEP | SYS_CLOCK_NANOSLEEP => result == 0,
         _ => false,
     }
@@ -2002,6 +2050,19 @@ pub fn cli(args: &[String]) -> i32 {
         "[run-elf] engine={} instructions={instructions} syscalls={}",
         report.engine, report.syscalls
     );
+    if let Some(hist) = &report.tier4_fallback_hist {
+        let native = report.insns_native.unwrap_or(0);
+        let fallback = report.insns_fallback.unwrap_or(0);
+        eprintln!("[run-elf] tier4-fallback-histogram (native={native} fallback={fallback}):");
+        for &(name, events, insns) in hist {
+            let pct = if fallback > 0 {
+                (insns as f64) * 100.0 / (fallback as f64)
+            } else {
+                0.0
+            };
+            eprintln!("  {name}: events={events} insns={insns} ({pct:.2}%)");
+        }
+    }
     if let Stop::Failed { diagnosis, .. } = &report.stop {
         eprintln!("run-elf: DIAGNOSIS: {diagnosis}");
     }

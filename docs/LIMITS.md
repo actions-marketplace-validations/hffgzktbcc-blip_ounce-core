@@ -48,8 +48,8 @@ does **not** show.
   - [No instruction count.](#no-instruction-count)
   - [kill and socket pairs are partial.](#kill-and-socket-pairs-are-partial)
   - [rt_sigqueueinfo (sigqueue) is partial.](#rt_sigqueueinfo-sigqueue-is-partial)
-  - [Raised signals need a single thread.](#raised-signals-need-a-single-thread)
-  - [sigaltstack is one stack per process.](#sigaltstack-is-one-stack-per-process)
+  - [Raised signals use per-thread masks and queues.](#raised-signals-use-per-thread-masks-and-queues)
+  - [`sigaltstack` is per thread.](#sigaltstack-is-per-thread)
   - [A 5 second stall bound is the only limit.](#a-5-second-stall-bound-is-the-only-limit)
   - [Threads are tested on one program.](#threads-are-tested-on-one-program)
   - [Evidence is thin.](#evidence-is-thin)
@@ -197,6 +197,12 @@ This means:
 
 This is a known trade-off: making Tier-4 deterministic would require counting every instruction on Tier-3 or
 interpreter, which forfeits the speed benefit that Tier-4 exists to deliver.
+
+To inspect which instruction variants trigger Tier-4 fallbacks on a run, set `OUNCE_TIER4_FALLBACK_HIST=1` with
+`--cpu=tier4` (in a `--features native-jit` build); `run-elf` prints a per-variant `(events, insns)` summary on stderr
+after the engine line without changing `ounce.run.v1`. The histogram attributes each fallback step to the instruction at
+the entry PC when Tier-4 exits to Tier-3 (or `<cold>`, `<fpcr>`, `<bti>`); because Tier-3 may execute a fused
+super-block on that step, `sum(insns)` matches `fallback_insns` exactly.
 
 ## Detail for three long table rows
 
@@ -346,13 +352,18 @@ These were last fully checked against the source at `main` (`6085cad`, 17 Dec 20
 ### Threads are scheduled, not parallel.
 
 - Guest threads run on one host thread, one at a time: `clone` with `pthread_create`'s flags, `futex` (`WAIT`, `WAKE`,
-  the `BITSET` forms, `REQUEUE`, `CMP_REQUEUE`), `CLONE_CHILD_CLEARTID` joins, per-thread `TPIDR_EL0`, `gettid` and
-  `prctl(PR_SET_NAME)`.
+  the `BITSET` forms, `REQUEUE`, `CMP_REQUEUE`, `WAKE_OP`), `CLONE_CHILD_CLEARTID` joins, per-thread `TPIDR_EL0`, `gettid`
+  and `prctl(PR_SET_NAME)`.
 - A thread runs until it blocks, yields, sleeps while another can run, exits, or has run 20,000 instructions, so the
   schedule is the same on every run.
 - `run-elf --seed=N` replaces that fixed creation-order choice with a seeded one among the runnable threads: the same
   seed replays the same interleaving and a different seed explores a different one (reproducible race exploration),
   while the quantum, blocking and wake rules are unchanged; without the flag the schedule is exactly the old one.
+- An Armv8-A litmus suite (`tests/linux-elf/src/litmus.c`, `src/linux/litmus_tests.rs`: `MP+dmb.ish`, `MP+rel-acq`,
+  `SB+dmb.ish`, `LB+dmb.ish`, `IRIW+dmb.ish`, and 2-thread `LDAXR`/`STLXR`, `LDADDAL`, `CASAL` increment races) runs on
+  Interpreter, Tier-3 and Tier-4 under default and seeded schedules; because guest threads run sequentially on one host
+  thread, the emulator satisfies sequential consistency (a strict subset of Armv8-A) and never generates weak non-SC
+  behaviours permitted on real Arm hardware.
 - The engines agree on the output of any program without data races, but they switch threads at different instructions,
   so instruction counts differ.
 - Futex waiters are matched by address alone (private and shared futexes are one key space, which Linux keeps apart).
@@ -364,11 +375,14 @@ These were last fully checked against the source at `main` (`6085cad`, 17 Dec 20
 - At most 4,096 threads, the main thread included, are alive at once; `clone` beyond that fails with `EAGAIN`, as at a
   Linux thread limit.
 - Thread ids are never reused, so once they run out at `u32::MAX` a further `clone` also fails with `EAGAIN`.
-- Not supported: `clone3` (ENOSYS; glibc falls back to `clone`), `FUTEX_WAKE_OP`, PI futexes, robust-futex recovery
+- Not supported: `clone3` (ENOSYS; glibc falls back to `clone`), PI futexes, robust-futex recovery
   (`set_robust_list` returns 0, or EINVAL for a size other than 24, but the list is never walked at thread exit, so no
   mutex is marked `FUTEX_OWNER_DIED`), restartable sequences (`rseq` returns ENOSYS, as on a kernel built without
-  `CONFIG_RSEQ`; no registration is kept and no `cpu_id` is written), and per-thread signal masks or signal delivery to a
-  chosen thread.
+  `CONFIG_RSEQ`; no registration is kept and no `cpu_id` is written), and `rt_sigtimedwait`/`sigwait`/`signalfd4`.
+- Each thread owns its signal mask (inherited on `clone(CLONE_THREAD)`), its `sigaltstack` (starts `SS_DISABLE` on new
+  threads, matching Linux 6.18.65), and its `tgkill`/`tkill` queue; raised signals with guest handlers are delivered to
+  the targeted thread (or an unblocked thread for process-directed signals) at syscall and slice boundaries on every
+  engine (`mt_signals.elf`). Blocked `read`/`futex`/`ppoll` calls are still not interrupted by a raised signal.
 - NUMA memory policy syscalls (`mbind`, `get_mempolicy`, `set_mempolicy`, `set_mempolicy_home_node`) return `ENOSYS`, as
   on a kernel built without `CONFIG_NUMA`.
 - `epoll` (`epoll_create1`, `epoll_ctl`, `epoll_pwait`) watches pipes, sockets, eventfds, timerfds and the standard
@@ -396,8 +410,9 @@ These were last fully checked against the source at `main` (`6085cad`, 17 Dec 20
 - a child cloned with an exit signal other than `SIGCHLD` (0 included) is a Linux "clone child" that plain
   `wait4`/`waitid` skip, `__WCLONE` (`0x80000000`) waits for clone children only and `__WALL` (`0x40000000`) for both, as
   Linux's `eligible_child`, while `__WNOTHREAD` is not accepted (`EINVAL`);
-- `waitid` takes `P_ALL`, `P_PID` and `P_PGID` (`P_PIDFD` is `EBADF`: pidfd support is limited to `pidfd_open`, not
-  `waitid`), requires one of
+- `waitid` takes `P_ALL`, `P_PID`, `P_PGID` and `P_PIDFD` (a `PIDFD_NONBLOCK` pidfd returns `EAGAIN` with a zeroed
+  `siginfo` while its target runs, matching Linux 6.18.65; a closed or non-pidfd descriptor is `EBADF`, and a non-child
+  pidfd is `ECHILD`), requires one of
   `WEXITED`/`WSTOPPED`/`WCONTINUED` (`EINVAL` otherwise, and for a `P_PID` id of 0 or less or a negative
   `P_PGID`/`P_PIDFD` id, checked before any child lookup), fills Linux's 128-byte `siginfo` (`SIGCHLD`, `CLD_EXITED` with
   the exit code or `CLD_KILLED`/`CLD_DUMPED` with the signal, decoded from the same raw status, the child's pid, uid 1000
@@ -434,12 +449,11 @@ These were last fully checked against the source at `main` (`6085cad`, 17 Dec 20
   disposition then in force);
 - `SIG_IGN` or `SA_NOCLDWAIT` also makes the kernel auto-reap the exiting child, so `wait4` blocks while a child still
   runs and then reports `ECHILD` (a zombie the parent already had stays waitable).
-- Limits: delivery to a handler in a multi-threaded parent stops the run as unimplemented, as for other raised signals;
-- a parent blocked in `read`, `futex`, `ppoll`/`pause` or a similar wait is not woken by it, as for `SIGALRM`;
+- Limits: a parent blocked in `read`, `futex`, `ppoll`/`pause` or a similar wait is not woken by it, as for `SIGALRM`;
 - tasks switch when one blocks or exits, and also when a guest polls for another process - a `wait4` or `waitid` with
-  `WNOHANG` that found nothing to reap, a `kill(pid, 0)` that found another guest process, `sched_yield`, or a completed
-  `nanosleep`/`clock_nanosleep` hands the CPU to the next runnable task - so a poll loop lets its child run, but a parent
-  that spins on plain instructions never does;
+  `WNOHANG` that found nothing to reap, a `waitid(P_PIDFD)` that returned `EAGAIN`, a `kill(pid, 0)` that found another
+  guest process, `sched_yield`, or a completed `nanosleep`/`clock_nanosleep` hands the CPU to the next runnable task - so
+  a poll loop lets its child run, but a parent that spins on plain instructions never does;
 - a `SIGCHLD` disposition of `SIG_IGN`, or `SA_NOCLDWAIT`, makes the kernel reap an exiting child itself, as Linux's
   `do_notify_parent` does (a child cloned with another exit signal is not affected): no zombie stays, so a later
   `wait4`/`waitid` blocks while a child still runs and then says `ECHILD`, and `kill(pid, 0)` on the gone child is
@@ -474,8 +488,8 @@ These were last fully checked against the source at `main` (`6085cad`, 17 Dec 20
   else `EINVAL`/`ESRCH`), the only flag is `PIDFD_NONBLOCK` (anything else is `EINVAL`), and the descriptor is `O_RDWR`,
   non-blocking with that flag and always close-on-exec. `poll`/`epoll` report `POLLIN|POLLRDNORM` once the target exits and
   `POLLIN|POLLRDNORM|POLLHUP` once it is reaped, whichever process holds the fd; the fd is not readable or writable.
-  `waitid(P_PIDFD)` (`P_PIDFD` is `EBADF`), `pidfd_send_signal` and passing a pidfd over a socket (`SCM_RIGHTS`) are not
-  supported.
+  `waitid(P_PIDFD)` and `pidfd_send_signal(pidfd, sig, info, 0)` are supported; non-zero `pidfd_send_signal` flags
+  (`EINVAL`) and passing a pidfd over a socket (`SCM_RIGHTS`) are not supported.
 
 ### `execve`/`execveat` replace the process image.
 
@@ -618,8 +632,8 @@ These were last fully checked against the source at `main` (`6085cad`, 17 Dec 20
   descriptors or a timeout.
 - With `--deterministic` the timer counts one nanosecond per instruction on top of the virtual clock, so in a loop with
   no system call the engines can run the handler at different instructions.
-- Arming `ITIMER_VIRTUAL` or `ITIMER_PROF` stops the run, and with more than one thread a `SIGALRM` handler stops the
-  run as other signal handlers do.
+- Arming `ITIMER_VIRTUAL` or `ITIMER_PROF` stops the run; `ITIMER_REAL`'s `SIGALRM` handler is delivered to an unblocked
+  thread when more than one thread exists.
 
 ### File locks:
 
@@ -655,6 +669,12 @@ These were last fully checked against the source at `main` (`6085cad`, 17 Dec 20
 - Calling `madvise` with `MADV_DONTNEED` (`4`) zeroes mapped pages in `MAP_PRIVATE | MAP_ANONYMOUS` mappings and the
   `brk` heap, while leaving file-backed and `MAP_SHARED` mappings intact.
 - Other advice values remain no-ops (returning 0, or `EINVAL` for an unaligned address or overflowing length).
+
+### `mlock`, `mlock2`, `munlock`, `mlockall` and `munlockall` validate flags and ranges as no-ops.
+
+- Because the emulator has no swap, these calls do not pin host memory and do not enforce `RLIMIT_MEMLOCK`.
+- `mlock`, `munlock` and `mlock2` return `EINVAL` for unknown flags (only `MLOCK_ONFAULT` = `1` is accepted by `mlock2`) or address/length overflow, `0` for `len == 0` with valid flags, and `ENOMEM` when the page-rounded range is not fully mapped (checked against Linux 6.18.65).
+- `mlockall` accepts non-empty combinations of `MCL_CURRENT` (`1`), `MCL_FUTURE` (`2`) and `MCL_ONFAULT` (`4`) except `MCL_ONFAULT` alone (`EINVAL`); `munlockall` returns `0`.
 
 ### Static, PIE and dynamically linked executables.
 
@@ -808,13 +828,14 @@ it does not do or show:
 - It differs from Linux here: at most 1024 real-time signals are held (then `tkill` and `sigqueue` give `EAGAIN`),
   whatever `RLIMIT_SIGPENDING` says; and a positive `si_code` with data past byte 48 of `siginfo` stops the run.
 
-### Raised signals need a single thread.
+### Raised signals use per-thread masks and queues.
 
-- A signal raised with `tgkill` or `tkill` (as `raise` does) enters its guest handler while the process has one thread,
-  including after `rt_sigprocmask` unblocks it (`raised_signals_and_brk_reach_guest_handlers_on_every_tier`).
-- With more than one thread the run ends with an `Unimplemented` diagnosis (exit status 70,
-  `a_raised_signal_with_a_handler_and_two_threads_is_unimplemented`), because the signal mask is shared by all guest
-  threads.
+- A signal raised with `tgkill` or `tkill` targets the named live thread's queue and mask; process-directed signals
+  (`kill`, `rt_sigqueueinfo`, child exit, `SIGALRM`) are delivered to any unblocked thread (`mt_signals.elf`,
+  `a_raised_signal_with_a_handler_and_two_threads_delivers_to_the_target_thread`,
+  `raised_signals_and_brk_reach_guest_handlers_on_every_tier`).
+- Delivery happens at syscall return (`rt_sigreturn` included), thread switches, and slice boundaries; blocked `read`,
+  `futex`, and `ppoll` calls are not interrupted.
 - `--cpu=native` delivers raised signals the same way but not a `BRK`'s `SIGTRAP`
   (`raised_signals_reach_guest_handlers_natively_but_brk_does_not`).
 - Synchronous `SIGILL`, `SIGBUS`, and guarded `SIGSEGV` faults reach guest handlers natively
@@ -823,14 +844,15 @@ it does not do or show:
 - `SIG_IGN` and a default action that terminates work: `tgkill(SIGABRT)` exits 134 like the interpreter
   (`sigabrt_without_a_handler_exits_134_like_the_interpreter`, `an_ignored_signal_is_dropped_like_the_interpreter`).
 
-### `sigaltstack` is one stack per process.
+### `sigaltstack` is per thread.
 
 - It follows Linux's `do_sigaltstack` (the Apple M3 under Linux is the reference, [break
   test](https://github.com/hffgzktbcc-blip/ounce-artifacts/tree/main/skeptic/2026-12-09)): `SS_ONSTACK` enables like `0`,
   `SS_AUTODISARM` disarms the stack on delivery and `rt_sigreturn` re-arms it, changing the stack while on it is `EPERM`,
   a stack under 5120 bytes (arm64 `MINSIGSTKSZ`) is `ENOMEM` unless disabled, and `old_ss` reports `SS_ONSTACK` or
   `SS_DISABLE`.
-- The guest has one alternate stack, where Linux keeps one per thread, so a second guest thread shares it.
+- Each guest thread keeps its own alternate stack; a newly cloned thread starts with `SS_DISABLE` (`mt_signals.elf`,
+  matching Linux 6.18.65).
 - The "on the stack" test uses the `sp` at the system call, so it is checked on 64 KiB stacks and the edges, not on
   every layout.
 
