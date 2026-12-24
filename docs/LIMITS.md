@@ -115,6 +115,16 @@ does **not** show.
 - The `exec_a64_sequence` libFuzzer target compares the interpreter with Tier-3 on one pass over up to 64 words, and
   with Tier-3 and Tier-4 on 80 passes (16,384-instruction budget). The 80-pass comparison keeps only FPSR.QC, skips
   Tier-4 when the words contain `MRS`/`MSR FPSR`, and compares nothing further when a side hits the budget.
+- [`tools/seqfuzz`](../tools/seqfuzz/README.md) compares seeded sequences from a fixed list of encodings between the
+  AArch64 host's chip and the interpreter, Tier-3 and Tier-4, by one 8-byte state digest per seed. It does not cover
+  atomics, half precision or vector floating point. The default `basic` profile has no backward branch other than the
+  outer loop, no exclusives, `FPCR` 0 and scalar `D` arithmetic; `--profile structured` adds only short counted loops,
+  calls, stack use and more addressing forms, with no nesting. `--profile stateful` adds exclusive sequences, the 16
+  `FPCR` `RMode`/`FZ`/`DN` modes and scalar `S`/`D` FP; it compares `FPSR` exception flags on odd seeds only, and no
+  store-exclusive status that hardware may vary. Only `--profile vector` has vector instructions: listed integer words,
+  and SIMD&FP loads and stores inside the scratch bytes, none of which faults. A
+  [nightly workflow](verify/seqfuzz/README.md) runs fresh seeds on the GitHub Arm runner; a run covers only its own
+  seeds and that chip.
 
 ### Scalar FMAX/FMIN/FMAXNM/FMINNM NaN handling matches ([fmaxnm-nan](verify/fmaxnm-nan/README.md))
 
@@ -203,12 +213,17 @@ interpreter, which forfeits the speed benefit that Tier-4 exists to deliver.
 
 To inspect which instruction variants trigger Tier-4 fallbacks on a run, set `OUNCE_TIER4_FALLBACK_HIST=1` with
 `--cpu=tier4` (in a `--features native-jit` build); `run-elf` prints a per-variant `(events, insns)` summary on stderr
-after the engine line without changing `ounce.run.v1`. The histogram attributes each fallback step to the instruction at
+after the engine line without changing `ounce.run.v1`. `SimdThreeSame`, `SimdTwoMisc`, `SimdShiftImm` and
+`DataProc1` cover many operations, so their rows are keyed by operation (`SimdThreeSame.Cmeq`). The histogram attributes each fallback step to the instruction at
 the entry PC when Tier-4 exits to Tier-3 (or `<cold>`, `<fpcr>`, `<bti>`); because Tier-3 may execute a fused
 super-block on that step, `sum(insns)` matches `fallback_insns` exactly. As of `#1089` M1, Tier-4 also lowers
-`MultiplyLong`, `MultiplyHigh`, `DataProc1` (`RBIT`/`REV16`/`REV32`/`REV64`), `AddSubCarry`
-(`ADC`/`SBC`), and `LoadLiteral` (`Wt`/`Xt`/`SW`/`St`/`Dt`/`Qt`) natively; `CLZ`, `CLS`, `ADCS`, `SBCS`, atomics, exclusives, most
-vector load/store/ALU classes, `Crc32`, crypto, and SVE continue to fall back to Tier-3.
+`MultiplyLong`, `MultiplyHigh`, `DataProc1` (`RBIT`/`REV16`/`REV32`/`REV64`/`CLZ`/`CLS`), `AddSubCarry`
+(`ADC`/`ADCS`/`SBC`/`SBCS`), and `LoadLiteral` (`Wt`/`Xt`/`SW`/`St`/`Dt`/`Qt`) natively. As of M2 it also lowers vector
+loads (`B`/`H`/`S`/`D`/`Q`; unscaled, pre/post-index, register offset, `S`/`D`/`Q` pairs) and vector stores of up to 8
+bytes in the same forms. `Q` stores in those forms still fall back, so the `SimdLoadStore`, `SimdLoadStoreReg` and
+`SimdLoadStorePair` rows now count only them (`STR Qt` with an unsigned immediate offset was already native). Atomics,
+exclusives, vector structure loads/stores (`LD1`-`LD4`, `ST1`-`ST4`), most vector ALU classes, `Crc32`, crypto, and SVE
+continue to fall back to Tier-3.
 
 ## Detail for three long table rows
 
