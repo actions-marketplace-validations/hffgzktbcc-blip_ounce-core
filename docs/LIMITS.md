@@ -112,6 +112,9 @@ does **not** show.
 - They are not exhaustive and not a proof of instruction-level correctness.
 - The [single-instruction fuzzer](verify/insn-fuzzer/README.md) exists, with seeded biased inputs; it does not cover all
   instructions, FPCR modes or multi-instruction interactions.
+- The `exec_a64_sequence` libFuzzer target compares the interpreter with Tier-3 on one pass over up to 64 words, and
+  with Tier-3 and Tier-4 on 80 passes (16,384-instruction budget). The 80-pass comparison keeps only FPSR.QC, skips
+  Tier-4 when the words contain `MRS`/`MSR FPSR`, and compares nothing further when a side hits the budget.
 
 ### Scalar FMAX/FMIN/FMAXNM/FMINNM NaN handling matches ([fmaxnm-nan](verify/fmaxnm-nan/README.md))
 
@@ -202,7 +205,10 @@ To inspect which instruction variants trigger Tier-4 fallbacks on a run, set `OU
 `--cpu=tier4` (in a `--features native-jit` build); `run-elf` prints a per-variant `(events, insns)` summary on stderr
 after the engine line without changing `ounce.run.v1`. The histogram attributes each fallback step to the instruction at
 the entry PC when Tier-4 exits to Tier-3 (or `<cold>`, `<fpcr>`, `<bti>`); because Tier-3 may execute a fused
-super-block on that step, `sum(insns)` matches `fallback_insns` exactly.
+super-block on that step, `sum(insns)` matches `fallback_insns` exactly. As of `#1089` M1, Tier-4 also lowers
+`MultiplyLong`, `MultiplyHigh`, `DataProc1` (`RBIT`/`REV16`/`REV32`/`REV64`), `AddSubCarry`
+(`ADC`/`SBC`), and `LoadLiteral` (`Wt`/`Xt`/`SW`/`St`/`Dt`/`Qt`) natively; `CLZ`, `CLS`, `ADCS`, `SBCS`, atomics, exclusives, most
+vector load/store/ALU classes, `Crc32`, crypto, and SVE continue to fall back to Tier-3.
 
 ## Detail for three long table rows
 
@@ -781,6 +787,17 @@ These were last fully checked against the source at `main` (`6085cad`, 17 Dec 20
   machine), and the Apple M3 does not have it.
 
 Not established at all: running arbitrary ARM64 or Linux applications, and automatic root-cause finding.
+
+## GDB remote debugging (`run-elf --gdb=PORT`)
+
+`run-elf --gdb=PORT` listens on `127.0.0.1` only (port 0 picks a free one, printed on stderr), waits for one debugger
+and runs the guest on the interpreter; asking for another engine is an error. Supported: read and write registers and
+memory, `stepi`, `continue`, software breakpoints (a PC check, guest memory is never patched), Ctrl-C, detach and kill.
+Not supported: watchpoints, hardware breakpoints, reverse execution, delivering a signal from the debugger, and more
+than one thread (the debugger sees the thread that runs next, and breakpoints apply to every guest thread and
+process). Memory writes obey guest permissions, so code pages cannot be rewritten. The target description covers
+`x0`-`x30`, `sp`, `pc`, `cpsr`, `v0`-`v31`, `fpsr` and `fpcr`; SVE, SME and system registers are not described.
+Checked with `gdb-multiarch` 15.1 on one program.
 
 ## Unknown Linux syscalls
 

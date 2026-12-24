@@ -37,6 +37,7 @@ mod cpu;
 mod disasm;
 mod diverge;
 mod fuzz_replay;
+mod gdb;
 mod lab;
 mod linux;
 mod mmu;
@@ -215,6 +216,7 @@ fn run_elf_with(bytes: &[u8], options: &RunOptions, sink: &mut dyn linux::syscal
         strict_syscalls: true,
         // The library API has no seed option: guest threads keep creation order.
         seed: None,
+        gdb: None,
     };
     let report = linux::runner::run(bytes, &argv, &linux_opts, sink, &mut |_| {});
     report.to_run_report(tier)
