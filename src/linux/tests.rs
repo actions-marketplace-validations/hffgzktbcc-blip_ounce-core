@@ -910,6 +910,45 @@ fn a_write_with_no_room_waits_for_the_reader_on_every_tier() {
     }
 }
 
+/// Sets `SIGPIPE` to `SIG_IGN`, as a program must on Linux to see `EPIPE` from a write with no reader.
+fn ignore_sigpipe(proc: &mut super::syscalls::Process, mem: &mut crate::mmu::Memory) {
+    const ACT: u64 = 0x7000_0000;
+    mem.map_range(ACT, 0x1000, crate::mmu::Permission::READ_WRITE);
+    mem.write_u64(ACT, 1).unwrap();
+    let ignored = proc.dispatch(
+        super::syscalls::SYS_RT_SIGACTION,
+        [13, ACT, 0, 8, 0, 0],
+        mem,
+        &mut Capture::default(),
+    );
+    assert_eq!(ignored, super::syscalls::Outcome::Return(0));
+}
+
+const SIGPIPE_FIXTURE: &[u8] = include_bytes!("../../tests/linux-elf/bin/sigpipe.elf");
+
+/// `sigpipe.c`: a write with no reader raises `SIGPIPE` in the writing thread, unless `MSG_NOSIGNAL` says not to, and is
+/// `EPIPE` if the process lives to see it. `sigpipe.expected` is what this same ELF prints under `qemu-aarch64` 8.2.2.
+#[test]
+fn a_write_with_no_reader_raises_sigpipe_on_every_tier() {
+    let want = normalize_newlines(include_str!("../../tests/linux-elf/sigpipe.expected"));
+    for tier in TIERS {
+        for deterministic in [false, true] {
+            let mut cap = Capture::default();
+            let opts = Options {
+                tier,
+                deterministic,
+                max_instructions: 100_000_000,
+                ..Options::default()
+            };
+            let argv = ["sigpipe".to_string()];
+            let r = run(SIGPIPE_FIXTURE, &argv, &opts, &mut cap, &mut |_| {});
+            let out = String::from_utf8_lossy(&cap.out);
+            assert_eq!(out, want, "{tier:?} deterministic={deterministic}: {r:?}");
+            assert_eq!(r.stop, Stop::Exited(0), "{tier:?} deterministic={deterministic}");
+        }
+    }
+}
+
 const WAITERS: &[u8] = include_bytes!("../../tests/linux-elf/bin/waiters.elf");
 
 /// `waiters.c` (#1632): two threads that both wait, on a pipe, an epoll instance, a timer or a timeout, each finish
@@ -929,6 +968,31 @@ fn two_waiting_threads_each_finish_their_own_wait_on_every_tier() {
             };
             let argv = ["waiters".to_string()];
             let r = run(WAITERS, &argv, &opts, &mut cap, &mut |_| {});
+            let out = String::from_utf8_lossy(&cap.out);
+            assert_eq!(out, want, "{tier:?} deterministic={deterministic}: {r:?}");
+            assert_eq!(r.stop, Stop::Exited(0), "{tier:?} deterministic={deterministic}");
+        }
+    }
+}
+
+const POLLWAIT: &[u8] = include_bytes!("../../tests/linux-elf/bin/pollwait.elf");
+
+/// `pollwait.c`: a `ppoll` with no timeout waits for a pipe to fill or drain, a hang-up, a timer, an epoll instance, an
+/// eventfd, a signal or another thread. `pollwait.expected` is what this same ELF prints under `qemu-aarch64` 8.2.2.
+#[test]
+fn a_ppoll_with_no_timeout_waits_for_what_it_asks_about_on_every_tier() {
+    let want = normalize_newlines(include_str!("../../tests/linux-elf/pollwait.expected"));
+    for tier in TIERS {
+        for deterministic in [false, true] {
+            let mut cap = Capture::default();
+            let opts = Options {
+                tier,
+                deterministic,
+                max_instructions: 100_000_000,
+                ..Options::default()
+            };
+            let argv = ["pollwait".to_string()];
+            let r = run(POLLWAIT, &argv, &opts, &mut cap, &mut |_| {});
             let out = String::from_utf8_lossy(&cap.out);
             assert_eq!(out, want, "{tier:?} deterministic={deterministic}: {r:?}");
             assert_eq!(r.stop, Stop::Exited(0), "{tier:?} deterministic={deterministic}");
@@ -1429,11 +1493,12 @@ fn a_signalfd_read_checks_the_buffer_address_before_anything_else() {
     assert_eq!(p.pending(), 0);
 }
 
-/// `ppoll` answers at once, so where Linux would wait for a signalfd it stops the run: with a timeout other than zero,
-/// with an interval timer armed, beside another kind of descriptor and through an epoll instance that watches it. With
-/// none of those it asks the runner to make the thread wait. A `ppoll` of no signalfd answers at once, timed or not.
+/// Where Linux would wait for a signalfd, `ppoll` stops the run: with a timeout other than zero, with an interval timer
+/// armed, beside another kind of descriptor and through an epoll instance that watches it. With none of those it asks
+/// the runner to make the thread wait. A `ppoll` of a pipe waits when it has no timeout and no interval timer is armed,
+/// and answers at once otherwise.
 #[test]
-fn a_ppoll_waits_only_for_signalfds_alone_without_a_timeout() {
+fn a_ppoll_waits_only_without_a_timeout_and_for_what_can_end_the_wait() {
     use super::syscalls::{EAGAIN, Outcome};
     let stop = Outcome::Unimplemented("ppoll that would wait for a signalfd".into());
     let wait = Outcome::Return(-EAGAIN);
@@ -1450,9 +1515,17 @@ fn a_ppoll_waits_only_for_signalfds_alone_without_a_timeout() {
     assert_eq!(p.ppoll(ep, 1, None), stop, "through an epoll instance");
     assert_eq!(p.call(59, [SignalFdProc::BUF, 0, 0, 0, 0, 0]), 0); // pipe2
     let pipe = i64::from(p.mem.read_u64(SignalFdProc::BUF).unwrap() as u32);
-    for timeout in [None, Some((2, 0))] {
-        assert_eq!(p.ppoll(pipe, 1, timeout), Outcome::Return(0), "{timeout:?}");
-    }
+    assert_eq!(p.ppoll(pipe, 1, Some((2, 0))), Outcome::Return(0), "a timed poll");
+    assert_eq!(p.ppoll(pipe, 1, None), wait, "with no timeout it waits");
+    assert_eq!(p.call(199, [1, 1, 0, SignalFdProc::BUF, 0, 0]), 0); // socketpair
+    let socket = i64::from(p.mem.read_u64(SignalFdProc::BUF).unwrap() as u32);
+    assert_eq!(p.ppoll(socket, 1, None), Outcome::Return(0), "a socket");
+    // these depend on the clock or on what is not modelled, so they answer at once
+    assert_eq!(p.ppoll(0, 4, None), Outcome::Return(0), "standard input, for writing");
+    let of_pipe = p.epoll_on(pipe);
+    assert_eq!(p.ppoll(of_pipe, 1, None), Outcome::Return(0), "an epoll instance");
+    let timer = p.call(85, [1, 0, 0, 0, 0, 0]); // timerfd_create
+    assert_eq!(p.ppoll(timer, 1, None), Outcome::Return(0), "a timer");
     p.mem
         .write_u64(SignalFdProc::IOV + 8, u64::from(pipe as u32) | 1 << 32)
         .unwrap();
@@ -1466,6 +1539,11 @@ fn a_ppoll_waits_only_for_signalfds_alone_without_a_timeout() {
     }
     assert_eq!(p.call(103, [0, SignalFdProc::BUF, 0, 0, 0, 0]), 0); // setitimer: ten seconds from now
     assert_eq!(p.ppoll(fd, 1, None), stop, "an interval timer");
+    assert_eq!(
+        p.ppoll(pipe, 1, None),
+        Outcome::Return(0),
+        "a pipe beside an interval timer"
+    );
     p.mem.write_u64(SignalFdProc::BUF + 16, 0).unwrap();
     assert_eq!(p.call(103, [0, SignalFdProc::BUF, 0, 0, 0, 0]), 0);
     assert_eq!(
@@ -10270,6 +10348,7 @@ fn pipe2_transfers_bytes_and_handles_close_flags_and_faults() {
     let mut proc = Process::new(0x10_0000);
     let mut mem = Memory::new();
     mem.map_range(0x1000, 0x4000, Permission::READ_WRITE);
+    ignore_sigpipe(&mut proc, &mut mem);
     let mut out = Capture::default();
 
     // Unknown flag -> EINVAL, bad pointer -> EFAULT
@@ -10390,6 +10469,7 @@ fn fork_shares_a_pipe_and_closes_it_together() {
     let mut parent = Process::new(0x10_0000);
     let mut mem = Memory::new();
     mem.map_range(0x1000, 0x4000, Permission::READ_WRITE);
+    ignore_sigpipe(&mut parent, &mut mem);
     let mut out = Capture::default();
     assert_eq!(
         parent.dispatch(SYS_PIPE2, [0x1000, 0, 0, 0, 0, 0], &mut mem, &mut out),
@@ -10545,6 +10625,7 @@ fn forked_child_exec_closes_only_its_own_cloexec_descriptors() {
     let mut parent = Process::new(0x10_0000);
     let mut mem = Memory::new();
     mem.map_range(0x1000, 0x4000, Permission::READ_WRITE);
+    ignore_sigpipe(&mut parent, &mut mem);
     let mut out = Capture::default();
     assert_eq!(
         parent.dispatch(SYS_PIPE2, [0x1000, O_CLOEXEC, 0, 0, 0, 0], &mut mem, &mut out),
@@ -11237,6 +11318,7 @@ fn socketpair_is_a_two_way_stream_like_linux() {
     let mut proc = Process::new(0x10_0000);
     let mut mem = Memory::new();
     mem.map_range(0x1000, 0x4000, Permission::READ_WRITE);
+    ignore_sigpipe(&mut proc, &mut mem);
     let mut out = Capture::default();
     let mut call =
         |proc: &mut Process, mem: &mut Memory, nr: u64, a: [u64; 6]| match proc.dispatch(nr, a, mem, &mut out) {
