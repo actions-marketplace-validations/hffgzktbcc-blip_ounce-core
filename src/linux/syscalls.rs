@@ -154,6 +154,7 @@ pub const SYS_CLOCK_GETRES: u64 = 114;
 pub const SYS_SCHED_SETAFFINITY: u64 = 122;
 pub const SYS_SCHED_GETAFFINITY: u64 = 123;
 pub const SYS_SCHED_YIELD: u64 = 124;
+pub const SYS_RT_SIGSUSPEND: u64 = 133;
 pub const SYS_RT_SIGACTION: u64 = 134;
 pub const SYS_RT_SIGPROCMASK: u64 = 135;
 pub const SYS_RT_SIGPENDING: u64 = 136;
@@ -363,6 +364,19 @@ const NOFILE_LIMIT: u32 = 1024;
 pub const MAX_SCRATCH_FILES: usize = 256;
 pub const MAX_FILE_BYTES: usize = 64 * 1024 * 1024;
 pub const MAX_PIPE_BYTES: usize = 64 * 1024;
+/// Linux's `PIPE_BUF`: a write of up to this many bytes to a pipe goes in whole or not at all.
+const PIPE_BUF: usize = 4096;
+
+/// The room a write of `len` bytes needs in a pipe or a stream socket before any of it goes in. A blocking write waits
+/// until all of it fits (up to the buffer's size), where Linux puts it in piece by piece: the reader gets the same
+/// bytes and the writer the same count. `whole` is the pipe rule that holds with `O_NONBLOCK` too.
+fn room_needed(len: usize, blocking: bool, whole: bool) -> usize {
+    if blocking || (whole && len <= PIPE_BUF) {
+        len.min(MAX_PIPE_BYTES)
+    } else {
+        1
+    }
+}
 pub const MAX_TOTAL_SCRATCH_BYTES: usize = 256 * 1024 * 1024;
 
 const AT_FDCWD: i64 = -100;
@@ -1395,7 +1409,7 @@ impl Process {
                         InodeKind::EventFd { count, .. } => *count < u64::MAX - 1,
                         InodeKind::Pipe(buf) => {
                             f.flags & O_ACCMODE != O_RDONLY
-                                && (buf.len() < MAX_PIPE_BYTES || !self.pipe_has_readers(ino))
+                                && (buf.len() + PIPE_BUF <= MAX_PIPE_BYTES || !self.pipe_has_readers(ino))
                         }
                     }
                 } else {
@@ -2955,16 +2969,30 @@ impl Process {
                 let outcome = self.sys_pselect6(a, mmu);
                 return self.end_ready_wait(outcome);
             }
+            SYS_RT_SIGSUSPEND => {
+                let outcome = self.sys_rt_sigsuspend(a[0], a[1], mmu);
+                return self.end_ready_wait(outcome);
+            }
             SYS_PPOLL if a[1] == 0 && a[2] == 0 && self.itimer_interrupts_within(u128::MAX).is_some() => {
                 return self.pause_for_alarm();
             }
-            SYS_PPOLL => match self.sys_ppoll(a, mmu) {
-                // `ppoll` does not wait here, so with time left to wait "nothing ready" is not yet Linux's answer
-                0 if has_time_to_wait(a[2], mmu) && self.polls_signalfd(a[0], a[1], mmu) => {
-                    return Outcome::Unimplemented("ppoll that would wait for a signalfd".into());
-                }
-                count => count,
-            },
+            SYS_PPOLL => {
+                let outcome = match self.sys_ppoll(a, mmu) {
+                    // `ppoll` answers at once, so with time left to wait "nothing ready" is not yet Linux's answer. The
+                    // one wait it makes is for signalfds alone, with no timeout and no interval timer
+                    0 if has_time_to_wait(a[2], mmu) && self.polls_signalfd(a[0], a[1], mmu) => {
+                        if a[2] != 0 || self.itimer.is_some() || !self.polls_only_signalfds(a[0], a[1], mmu) {
+                            return Outcome::Unimplemented("ppoll that would wait for a signalfd".into());
+                        }
+                        let mask = (a[3] != 0).then(|| mmu.read_u64(a[3]).unwrap_or_default());
+                        self.wait_timed = false;
+                        // `EAGAIN` asks the runner to make the thread wait and run the call again
+                        self.wait_for_ready(mask, false).unwrap_or(Outcome::Return(-EAGAIN))
+                    }
+                    count => Outcome::Return(count),
+                };
+                return self.end_ready_wait(outcome);
+            }
             SYS_READLINKAT => self.sys_readlinkat(a[0] as i64, a[1], a[2], a[3], mmu),
             SYS_NEWFSTATAT => self.sys_newfstatat(a[0] as i64, a[1], a[2], a[3] as i32, mmu),
             SYS_FSTAT => self.sys_fstat(a[0], a[1], mmu),
@@ -4685,6 +4713,7 @@ impl Process {
             return -EBADF;
         }
         let count = data.len() as u64;
+        let blocking = file.flags & O_NONBLOCK == 0;
         match file.kind {
             FileKind::Stdin => -EBADF,
             FileKind::Exe => -EBADF,
@@ -4748,10 +4777,11 @@ impl Process {
                         if data.is_empty() {
                             return 0;
                         }
-                        let n = data.len().min(MAX_PIPE_BYTES.saturating_sub(rx.len()));
-                        if n == 0 {
+                        let avail = MAX_PIPE_BYTES.saturating_sub(rx.len());
+                        if avail < room_needed(data.len(), blocking, false) {
                             return -EAGAIN;
                         }
+                        let n = data.len().min(avail);
                         if total_scratch + n > MAX_TOTAL_SCRATCH_BYTES {
                             return -ENOSPC;
                         }
@@ -4784,7 +4814,7 @@ impl Process {
                             return 0;
                         }
                         let avail = MAX_PIPE_BYTES.saturating_sub(pipe_buf.len());
-                        if avail == 0 {
+                        if avail < room_needed(data.len(), blocking, true) {
                             return -EAGAIN;
                         }
                         let n = data.len().min(avail);
@@ -5509,7 +5539,8 @@ impl Process {
         (ready, count)
     }
 
-    /// Nanoseconds until the first armed timerfd in the read set expires, or until a `SIGALRM` for a signalfd in it.
+    /// Nanoseconds until the first armed timerfd in the read set expires, or until a `SIGALRM` for a signalfd in it;
+    /// an epoll instance in the set counts with the timers and signalfds it watches.
     fn select_next_timer(&mut self, n: u32, read: &[u64]) -> Option<u128> {
         let mut first: Option<u128> = None;
         for fd in 0..n {
@@ -5519,6 +5550,9 @@ impl Process {
             let kind = self.file_of(fd).map(|f| f.kind);
             if let Some(FileKind::SignalFd(id)) = kind {
                 first = first.into_iter().chain(self.signalfd_alarm(id)).min();
+            }
+            if let Some(FileKind::Epoll(id)) = kind {
+                first = first.into_iter().chain(self.epoll_next_timer(id)).min();
             }
             let Some(FileKind::TimerFd(id)) = kind else {
                 continue;
@@ -5895,6 +5929,11 @@ impl Process {
             }
             _ => false,
         })
+    }
+
+    /// Whether every descriptor a `pollfd` array names is a signalfd.
+    fn polls_only_signalfds(&self, fds: u64, nfds: u64, mmu: &Memory) -> bool {
+        Self::polled_fds(fds, nfds, mmu).all(|fd| self.is_signalfd(fd.into()))
     }
 
     fn sys_epoll_create1(&mut self, flags: u64) -> i64 {
@@ -7573,28 +7612,17 @@ impl Process {
         } else {
             // Hints are advisory. Never overlap a live reservation or a fixed mapping.
             let hint = addr & !(PAGE - 1);
-            let mut b = if hint >= self.layout.mmap_base
+            let from = if hint >= self.layout.mmap_base
                 && hint.checked_add(len).is_some_and(|e| e <= self.layout.mmap_limit)
             {
                 hint
             } else {
                 self.mmap_next
             };
-            loop {
-                let Some(end) = b.checked_add(len).filter(|&e| e <= self.layout.mmap_limit) else {
-                    return Ok(-ENOMEM);
-                };
-                let overlap = self
-                    .mappings
-                    .iter()
-                    .filter(|m| m.start < end && m.end > b)
-                    .map(|m| m.end)
-                    .max();
-                match overlap {
-                    Some(e) => b = e,
-                    None => break b,
-                }
-            }
+            let Some(base) = self.free_span(from, len, None, mmu) else {
+                return Ok(-ENOMEM);
+            };
+            base
         };
         // Pages wholly past the end of the file are reserved but hold nothing (see `Memory::map_past_eof`).
         let in_file = match file_map {
@@ -7818,7 +7846,7 @@ impl Process {
         {
             return -ENOMEM;
         }
-        let Some(base) = self.place_moved_mapping(old, old_len, new_len) else {
+        let Some(base) = self.free_span(self.mmap_next, new_len, Some((old, old + old_len)), mmu) else {
             return -ENOMEM;
         };
         let mut data = vec![0u8; old_len as usize];
@@ -7857,26 +7885,36 @@ impl Process {
         base as i64
     }
 
-    /// A free span of `new_len` bytes at or above `mmap_next`, not overlapping `old..old+old_len`
-    /// or an existing reservation. `old + old_len` is known not to wrap.
-    fn place_moved_mapping(&self, old: u64, old_len: u64, new_len: u64) -> Option<u64> {
-        let old_end = old + old_len;
-        let mut base = self.mmap_next;
+    /// The first span of `len` bytes at or above `from` that meets no reservation and none of `also`,
+    /// or `None` when the window ends first.
+    fn span_from(&self, from: u64, len: u64, also: &[(u64, u64)]) -> Option<u64> {
+        let mut base = from;
         loop {
-            let end = base.checked_add(new_len).filter(|&e| e <= self.layout.mmap_limit)?;
-            let reserved = self
+            let end = base.checked_add(len).filter(|&e| e <= self.layout.mmap_limit)?;
+            let taken = self
                 .mappings
                 .iter()
-                .filter(|m| m.start < end && m.end > base)
-                .map(|m| m.end)
+                .map(|m| (m.start, m.end))
+                .chain(also.iter().copied())
+                .filter(|&(s, e)| s < end && e > base)
+                .map(|(_, e)| e)
                 .max();
-            let source = (old < end && old_end > base).then_some(old_end);
-            match reserved.into_iter().chain(source).max() {
-                Some(e) if e > base => base = e,
-                Some(_) => return None,
+            match taken {
+                Some(e) => base = e,
                 None => return Some(base),
             }
         }
+    }
+
+    /// A free span for a new or moved mapping: at or above `from`, and once nothing is left there,
+    /// from the bottom of the window, so that freed addresses are used again. That second search also
+    /// keeps clear of pages mapped without a reservation. `source` is the span a `mremap` moves from.
+    fn free_span(&self, from: u64, len: u64, source: Option<(u64, u64)>, mmu: &Memory) -> Option<u64> {
+        self.span_from(from, len, source.as_slice()).or_else(|| {
+            let mut taken: Vec<_> = mmu.regions().into_iter().map(|(s, e, _)| (s, e)).collect();
+            taken.extend(source);
+            self.span_from(self.layout.mmap_base, len, &taken)
+        })
     }
 
     /// `madvise(addr, len, advice)`: `MADV_DONTNEED` zeroes private anonymous pages (`MAP_PRIVATE |
@@ -8078,6 +8116,39 @@ impl Process {
         match self.wait_ns(ns) {
             Ok(()) => Outcome::Return(0),
             Err(stop) => stop,
+        }
+    }
+
+    /// `rt_sigsuspend(mask, sigsetsize)`: waits under `mask` until a handled signal, then answers `EINTR`; the
+    /// thread's own mask comes back once the handler's frame is built (`end_ready_wait`). `EAGAIN` asks the runner to
+    /// make the thread wait and run the call again.
+    fn sys_rt_sigsuspend(&mut self, mask_ptr: u64, size: u64, mmu: &Memory) -> Outcome {
+        let expired = std::mem::take(&mut self.wait_expired);
+        if size != 8 {
+            return Outcome::Return(-EINVAL);
+        }
+        let Ok(mask) = mmu.read_u64(mask_ptr) else {
+            return Outcome::Return(-EFAULT);
+        };
+        let mut ended = self.wait_for_ready(Some(mask), false);
+        if ended.is_none() {
+            // an interval timer is what can still end the wait when no thread can run
+            let alarm = self.alarm_ending_ready_wait();
+            self.wait_timed = alarm.is_some();
+            if expired && let Some(wait) = alarm {
+                if let Some(stop) = self.wait_on_clock(wait, "asked rt_sigsuspend to wait") {
+                    return stop;
+                }
+                ended = self
+                    .alarm_before_rescan()
+                    .or_else(|| self.wait_for_ready(Some(mask), false));
+            }
+        }
+        match ended {
+            // the call is never started again: a signal whose handler this thread runs ends it
+            Some(Outcome::Restart) => Outcome::Return(-EINTR),
+            Some(outcome) => outcome,
+            None => Outcome::Return(-EAGAIN),
         }
     }
 
@@ -8529,6 +8600,7 @@ pub fn syscall_name(nr: u64) -> Option<&'static str> {
         130 => "tkill",
         131 => "tgkill",
         132 => "sigaltstack",
+        133 => "rt_sigsuspend",
         134 => "rt_sigaction",
         135 => "rt_sigprocmask",
         136 => "rt_sigpending",

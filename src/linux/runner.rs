@@ -5,8 +5,9 @@ use super::layout::Layout;
 use super::signals::{CLD_EXITED, CLD_KILLED, SIGCHLD, SyncFault};
 use super::syscalls::{
     E2BIG, EAGAIN, EFAULT, EINVAL, ENOENT, ENOEXEC, ESRCH, ExecSpec, ForkSpec, LOCK_NB, MSG_DONTWAIT, Outcome, Output,
-    PIDFD_NONBLOCK, Process, RWF_NOWAIT, SYS_CLOCK_NANOSLEEP, SYS_EPOLL_PWAIT, SYS_FLOCK, SYS_NANOSLEEP, SYS_PREADV2,
-    SYS_PSELECT6, SYS_READ, SYS_READV, SYS_RT_SIGTIMEDWAIT, SYS_SCHED_YIELD, SYS_WAIT4, SYS_WAITID, WNOHANG,
+    PIDFD_NONBLOCK, Process, RWF_NOWAIT, SYS_CLOCK_NANOSLEEP, SYS_EPOLL_PWAIT, SYS_FLOCK, SYS_NANOSLEEP, SYS_PPOLL,
+    SYS_PREADV2, SYS_PSELECT6, SYS_PWRITEV2, SYS_READ, SYS_READV, SYS_RT_SIGSUSPEND, SYS_RT_SIGTIMEDWAIT,
+    SYS_SCHED_YIELD, SYS_WAIT4, SYS_WAITID, SYS_WRITE, SYS_WRITEV, WNOHANG,
 };
 use super::threads::{Step, Threads};
 use crate::cpu::tier2_jit::BlockExit;
@@ -402,16 +403,18 @@ pub(super) fn handle_svc(
         Ok(o) => o,
         Err(why) => return SvcAction::Stop(SvcStop::Panic { nr, why }),
     };
-    // `dispatch` answers EAGAIN for any empty pipe or socket; without O_NONBLOCK the thread waits instead
-    // (207 is `recvfrom`, which MSG_DONTWAIT keeps from waiting; RWF_NOWAIT does the same for `preadv2`)
-    let waits = matches!(nr, SYS_READ | SYS_READV)
-        || (nr == 207 && args[3] & MSG_DONTWAIT == 0)
-        || (nr == SYS_PREADV2 && args[5] as u32 & RWF_NOWAIT == 0);
+    // `dispatch` answers EAGAIN for any empty or full pipe or socket; without O_NONBLOCK the thread waits instead
+    // (206 and 207 are `sendto` and `recvfrom`, which MSG_DONTWAIT keeps from waiting; RWF_NOWAIT does the same for
+    // `preadv2` and `pwritev2`)
+    let waits = matches!(nr, SYS_READ | SYS_READV | SYS_WRITE | SYS_WRITEV)
+        || (matches!(nr, 206 | 207) && args[3] & MSG_DONTWAIT == 0)
+        || (matches!(nr, SYS_PREADV2 | SYS_PWRITEV2) && args[5] as u32 & RWF_NOWAIT == 0);
     // a held `flock` also waits without LOCK_NB, whatever the descriptor's O_NONBLOCK says
     let locked = nr == SYS_FLOCK && args[1] as u32 & LOCK_NB == 0;
     let blocked = outcome == Outcome::Return(-EAGAIN) && (locked || (waits && proc.is_blocking_stream(args[0])));
-    // `pselect6` and `epoll_pwait` answer EAGAIN only to ask the thread to wait
-    let selecting = matches!(nr, SYS_PSELECT6 | SYS_EPOLL_PWAIT) && outcome == Outcome::Return(-EAGAIN);
+    // `pselect6`, `ppoll`, `epoll_pwait` and `rt_sigsuspend` answer EAGAIN only to ask the thread to wait
+    let selecting = matches!(nr, SYS_PSELECT6 | SYS_PPOLL | SYS_EPOLL_PWAIT | SYS_RT_SIGSUSPEND)
+        && outcome == Outcome::Return(-EAGAIN);
     let waiting_child = outcome == Outcome::WaitForChild;
     let waiting_signal = outcome == Outcome::WaitForSignal;
     if let Some(log) = trace {
@@ -422,7 +425,7 @@ pub(super) fn handle_svc(
         }
     }
     if blocked || selecting {
-        // x0 still holds the descriptor: back up onto the `svc` so the read runs again when the thread resumes
+        // x0 still holds the descriptor: back up onto the `svc` so the call runs again when the thread resumes
         cpu.regs.pc = pc;
         *syscalls -= 1;
         return match threads.block_on_io(cpu, selecting && proc.wait_timed) {
@@ -1452,8 +1455,9 @@ fn run_traced(
     .with_seed(opts.seed);
     // While a trace records, the engine runs one instruction at a time; the thread quantum still counts whole slices.
     let mut quantum_used = 0usize;
-    // The task whose code is in the engines' caches (each task has its own address space).
-    let mut running = 0usize;
+    // The process whose code is in the engines' caches (each has its own address space). By pid, not by
+    // place in the table: removing an exited task moves the others into its place.
+    let mut running = pid;
     let mut debugger = match opts.gdb.map(Debugger::accept).transpose() {
         Ok(debugger) => debugger,
         Err(e) => {
@@ -1468,8 +1472,9 @@ fn run_traced(
         // The engines cache decoded and compiled code by pc alone, but each task has its own address
         // space: after an exec the child and its parent share pcs with different code. Never let one
         // task's cached code run in another.
-        if tasks.current != running {
-            running = tasks.current;
+        let current = tasks.current().proc.pid;
+        if current != running {
+            running = current;
             cpu.jit.invalidate_all();
             engine.flush_after_exec();
         }
@@ -1669,7 +1674,9 @@ fn run_traced(
                             || is_poll_for_other_task(nr, args, ret)
                                 && (nr != SYS_WAITID || ret != 0 || waitid_found_nothing(&task.mmu.borrow(), args[2]));
                         // (a thread switch inside the call has already been the yield)
-                        if polled && task.threads.current_tid() == tid_before {
+                        let switched = task.threads.current_tid() != tid_before;
+                        let waited = task.threads.is_io_blocked(tid_before);
+                        if polled && !switched {
                             // every system call starts a new slice, so a zero-timeout wait loop is never
                             // preempted: a sibling thread that may send the signal gets a turn here
                             if nr == SYS_RT_SIGTIMEDWAIT || empty_signalfd {
@@ -1680,8 +1687,12 @@ fn run_traced(
                             }
                         }
                         // the call may have written to or closed a pipe or socket that a blocked
-                        // reader in another task waits on (its own task's waiters already woke inside)
-                        tasks.wake_io_waiters();
+                        // reader in another task waits on (its own task's waiters already woke inside). A call
+                        // that only began to wait did neither: waking for it has waiting threads take turns for
+                        // ever, and their timeouts never run out
+                        if !(switched && waited) {
+                            tasks.wake_io_waiters();
+                        }
                         continue;
                     }
                     SvcAction::Forked(spec) => {
@@ -2128,6 +2139,15 @@ fn read_stdin(source: impl std::io::Read) -> Result<Vec<u8>, String> {
     Ok(bytes)
 }
 
+/// A line of the report on stderr. A reader that has gone away (`2>&1 | head`) must not turn the
+/// guest's exit status into a panic, so a failed write is dropped.
+macro_rules! report_line {
+    ($($arg:tt)*) => {{
+        use std::io::Write as _;
+        let _ = writeln!(std::io::stderr(), $($arg)*);
+    }};
+}
+
 /// CLI entry: `args` are everything after `run-elf`. Returns the process exit status.
 pub fn cli(args: &[String]) -> i32 {
     let mut opts = Options {
@@ -2281,7 +2301,7 @@ pub fn cli(args: &[String]) -> i32 {
             let mut argv = vec![path.clone()];
             argv.extend(guest);
             run_with_stdin(&bytes, &argv, &opts, &stdin_bytes, &mut HostOutput, &mut |l| {
-                eprintln!("[run-elf] {l}")
+                report_line!("[run-elf] {l}")
             })
         }
         Err(e) => fail(
@@ -2298,28 +2318,29 @@ pub fn cli(args: &[String]) -> i32 {
     } else {
         report.instructions.to_string()
     };
-    eprintln!(
+    report_line!(
         "[run-elf] engine={} instructions={instructions} syscalls={}",
-        report.engine, report.syscalls
+        report.engine,
+        report.syscalls
     );
     if let Some(hist) = &report.tier4_fallback_hist {
         let native = report.insns_native.unwrap_or(0);
         let fallback = report.insns_fallback.unwrap_or(0);
-        eprintln!("[run-elf] tier4-fallback-histogram (native={native} fallback={fallback}):");
+        report_line!("[run-elf] tier4-fallback-histogram (native={native} fallback={fallback}):");
         for &(name, events, insns) in hist {
             let pct = if fallback > 0 {
                 (insns as f64) * 100.0 / (fallback as f64)
             } else {
                 0.0
             };
-            eprintln!("  {name}: events={events} insns={insns} ({pct:.2}%)");
+            report_line!("  {name}: events={events} insns={insns} ({pct:.2}%)");
         }
     }
     if let Stop::Failed { diagnosis, .. } = &report.stop {
-        eprintln!("run-elf: DIAGNOSIS: {diagnosis}");
+        report_line!("run-elf: DIAGNOSIS: {diagnosis}");
     }
     if dump_regs {
-        eprintln!("[run-elf] {}", describe_regs(report.detail.regs));
+        report_line!("[run-elf] {}", describe_regs(report.detail.regs));
     }
     run_report::write_if_configured(&report.to_run_report(opts.tier));
     report.exit_status()

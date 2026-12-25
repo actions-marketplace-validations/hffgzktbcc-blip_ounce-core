@@ -884,6 +884,117 @@ fn what_run_elf_does_not_model_of_a_signalfd_stops_the_run_on_every_tier() {
     }
 }
 
+const PIPEFULL: &[u8] = include_bytes!("../../tests/linux-elf/bin/pipefull.elf");
+
+/// `pipefull.c`: a write to a full pipe, socket pair or eventfd waits for the reader unless the descriptor is
+/// non-blocking, and a write of up to 4096 bytes to a pipe goes in whole or not at all. `pipefull.expected` is what this
+/// same ELF prints under `qemu-aarch64` 8.2.2.
+#[test]
+fn a_write_with_no_room_waits_for_the_reader_on_every_tier() {
+    let want = normalize_newlines(include_str!("../../tests/linux-elf/pipefull.expected"));
+    for tier in TIERS {
+        for deterministic in [false, true] {
+            let mut cap = Capture::default();
+            let opts = Options {
+                tier,
+                deterministic,
+                max_instructions: 100_000_000,
+                ..Options::default()
+            };
+            let argv = ["pipefull".to_string()];
+            let r = run(PIPEFULL, &argv, &opts, &mut cap, &mut |_| {});
+            let out = String::from_utf8_lossy(&cap.out);
+            assert_eq!(out, want, "{tier:?} deterministic={deterministic}: {r:?}");
+            assert_eq!(r.stop, Stop::Exited(0), "{tier:?} deterministic={deterministic}");
+        }
+    }
+}
+
+const WAITERS: &[u8] = include_bytes!("../../tests/linux-elf/bin/waiters.elf");
+
+/// `waiters.c` (#1632): two threads that both wait, on a pipe, an epoll instance, a timer or a timeout, each finish
+/// their own wait. They used to wake each other for ever, so no timeout ran out. `waiters.expected` is what this same
+/// ELF prints under `qemu-aarch64` 8.2.2.
+#[test]
+fn two_waiting_threads_each_finish_their_own_wait_on_every_tier() {
+    let want = normalize_newlines(include_str!("../../tests/linux-elf/waiters.expected"));
+    for tier in TIERS {
+        for deterministic in [false, true] {
+            let mut cap = Capture::default();
+            let opts = Options {
+                tier,
+                deterministic,
+                max_instructions: 100_000_000,
+                ..Options::default()
+            };
+            let argv = ["waiters".to_string()];
+            let r = run(WAITERS, &argv, &opts, &mut cap, &mut |_| {});
+            let out = String::from_utf8_lossy(&cap.out);
+            assert_eq!(out, want, "{tier:?} deterministic={deterministic}: {r:?}");
+            assert_eq!(r.stop, Stop::Exited(0), "{tier:?} deterministic={deterministic}");
+        }
+    }
+}
+
+const POLLSIG: &[u8] = include_bytes!("../../tests/linux-elf/bin/pollsig.elf");
+
+/// `pollsig.c` (#1091): a `ppoll` of signalfds alone with no timeout waits for a signal from a thread or a child, or a
+/// handled one, under the call's mask, also beside a thread blocked in `read`. The mode "timed" is the part that needs
+/// no wait: a timed poll that runs out before a sleeping process or thread beside it is done, as busybox's
+/// `read -t 1` beside `sleep 2`. `pollsig.expected` is what this same ELF prints under `qemu-aarch64` 8.2.2.
+#[test]
+fn a_ppoll_of_signalfds_alone_waits_and_a_timed_poll_answers_as_before_on_every_tier() {
+    let want = normalize_newlines(include_str!("../../tests/linux-elf/pollsig.expected"));
+    let timed = "poll_times_out_beside_a_sleeping_process=0\npoll_times_out_beside_a_timed_select=0\n";
+    for tier in TIERS {
+        for deterministic in [false, true] {
+            for (args, want) in [(&["pollsig"][..], want.as_str()), (&["pollsig", "timed"], timed)] {
+                let argv: Vec<String> = args.iter().map(|s| s.to_string()).collect();
+                let mut cap = Capture::default();
+                let opts = Options {
+                    tier,
+                    deterministic,
+                    max_instructions: 100_000_000,
+                    ..Options::default()
+                };
+                let r = run(POLLSIG, &argv, &opts, &mut cap, &mut |_| {});
+                let out = String::from_utf8_lossy(&cap.out);
+                assert_eq!(out, want, "{args:?} {tier:?} deterministic={deterministic}: {r:?}");
+                assert_eq!(
+                    r.stop,
+                    Stop::Exited(0),
+                    "{args:?} {tier:?} deterministic={deterministic}"
+                );
+            }
+        }
+    }
+}
+
+const SIGSUSPEND: &[u8] = include_bytes!("../../tests/linux-elf/bin/sigsuspend.elf");
+
+/// `sigsuspend.c` (#1091): `rt_sigsuspend` waits under the call's mask for a handled signal from a thread, a child, a
+/// child's exit or an interval timer, returns `EINTR` and gives the thread's own mask back; an ignored signal does not
+/// end it. `sigsuspend.expected` is what this same ELF prints under `qemu-aarch64` 8.2.2.
+#[test]
+fn rt_sigsuspend_waits_for_a_handled_signal_on_every_tier() {
+    let want = normalize_newlines(include_str!("../../tests/linux-elf/sigsuspend.expected"));
+    for tier in TIERS {
+        for deterministic in [false, true] {
+            let mut cap = Capture::default();
+            let opts = Options {
+                tier,
+                deterministic,
+                max_instructions: 100_000_000,
+                ..Options::default()
+            };
+            let r = run(SIGSUSPEND, &["sigsuspend".into()], &opts, &mut cap, &mut |_| {});
+            let out = String::from_utf8_lossy(&cap.out);
+            assert_eq!(out, want, "{tier:?} deterministic={deterministic}: {r:?}");
+            assert_eq!(r.stop, Stop::Exited(0), "{tier:?} deterministic={deterministic}");
+        }
+    }
+}
+
 const WAITINTR: &[u8] = include_bytes!("../../tests/linux-elf/bin/waitintr.elf");
 
 /// `waitintr.c` (#1091): a handled signal ends a blocked `pselect6` or `epoll_pwait` with `EINTR`, whether a timer,
@@ -1318,30 +1429,53 @@ fn a_signalfd_read_checks_the_buffer_address_before_anything_else() {
     assert_eq!(p.pending(), 0);
 }
 
-/// `ppoll` never waits here, so where Linux would it stops the run: with any timeout but zero, whatever events are
-/// asked of the signalfd, and through an epoll instance that watches it.
+/// `ppoll` answers at once, so where Linux would wait for a signalfd it stops the run: with a timeout other than zero,
+/// with an interval timer armed, beside another kind of descriptor and through an epoll instance that watches it. With
+/// none of those it asks the runner to make the thread wait. A `ppoll` of no signalfd answers at once, timed or not.
 #[test]
-fn a_ppoll_that_would_wait_for_a_signalfd_stops_the_run() {
-    use super::syscalls::Outcome;
+fn a_ppoll_waits_only_for_signalfds_alone_without_a_timeout() {
+    use super::syscalls::{EAGAIN, Outcome};
     let stop = Outcome::Unimplemented("ppoll that would wait for a signalfd".into());
+    let wait = Outcome::Return(-EAGAIN);
     let mut p = SignalFdProc::new();
     p.block_all();
     let fd = p.signalfd4(-1, 1 << 9, 0);
     let ep = p.epoll_on(fd);
     for of in [fd, ep] {
         assert_eq!(p.ppoll(of, 1, Some((0, 0))), Outcome::Return(0));
-        for timeout in [None, Some((0, 1)), Some((2, 0))] {
+        for timeout in [Some((0, 1)), Some((2, 0))] {
             assert_eq!(p.ppoll(of, 1, timeout), stop, "{of} {timeout:?}");
         }
     }
-    for events in [0, 0x40] {
-        assert_eq!(p.ppoll(fd, events, None), stop, "events {events:#x}"); // none, POLLRDNORM
+    assert_eq!(p.ppoll(ep, 1, None), stop, "through an epoll instance");
+    assert_eq!(p.call(59, [SignalFdProc::BUF, 0, 0, 0, 0, 0]), 0); // pipe2
+    let pipe = i64::from(p.mem.read_u64(SignalFdProc::BUF).unwrap() as u32);
+    for timeout in [None, Some((2, 0))] {
+        assert_eq!(p.ppoll(pipe, 1, timeout), Outcome::Return(0), "{timeout:?}");
     }
+    p.mem
+        .write_u64(SignalFdProc::IOV + 8, u64::from(pipe as u32) | 1 << 32)
+        .unwrap();
+    p.mem
+        .write_u64(SignalFdProc::IOV, u64::from(fd as u32) | 1 << 32)
+        .unwrap();
+    let both = p.outcome(73, [SignalFdProc::IOV, 2, 0, 0, 8, 0]);
+    assert_eq!(both, stop, "a pipe beside it");
+    for (word, value) in [(0, 0), (8, 0), (16, 10), (24, 0)] {
+        p.mem.write_u64(SignalFdProc::BUF + word, value).unwrap();
+    }
+    assert_eq!(p.call(103, [0, SignalFdProc::BUF, 0, 0, 0, 0]), 0); // setitimer: ten seconds from now
+    assert_eq!(p.ppoll(fd, 1, None), stop, "an interval timer");
+    p.mem.write_u64(SignalFdProc::BUF + 16, 0).unwrap();
+    assert_eq!(p.call(103, [0, SignalFdProc::BUF, 0, 0, 0, 0]), 0);
     assert_eq!(
         p.ppoll(-1, 1, None),
         Outcome::Return(0),
         "a negative descriptor is skipped"
     );
+    for events in [1, 0, 0x40] {
+        assert_eq!(p.ppoll(fd, events, None), wait, "events {events:#x}"); // POLLIN, none, POLLRDNORM
+    }
     p.raise(10, false);
     assert_eq!(p.ppoll(fd, 1, None), Outcome::Return(1));
     assert_eq!(p.ppoll(ep, 1, Some((2, 0))), Outcome::Return(1));
@@ -3626,6 +3760,80 @@ fn execve_replaces_the_image_and_runs_it_with_new_args() {
             "argc=3\nargv: args\nargv: one\nargv: two words\npagesz=4096\n",
             "{tier:?}"
         );
+    }
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+/// Each process runs its own code, also after another one has exited. The first child execs a program
+/// with other instructions at the address where the second child resumes, runs them and exits. The
+/// second child then takes its place in the task table and must not run them.
+#[test]
+fn a_process_never_runs_the_cached_code_of_one_that_exited() {
+    const CODE: u64 = 0x40_0000 + 120;
+    const WORDS: u64 = 36;
+    const RESUME: usize = 11;
+    let data = CODE + WORDS * 4;
+    let argv = data + 8;
+    let mut code: Vec<u32> = vec![
+        0xD280_0220, // mov x0, #17 (SIGCHLD)
+        0xD280_0001, // mov x1, #0
+        0xD280_0002, // mov x2, #0
+        0xD280_0003, // mov x3, #0
+        0xD280_0004, // mov x4, #0
+        0xD280_1B88, // mov x8, #220 (clone)
+        0xD400_0001, // svc #0: fork the first child
+        0xB400_0240, // cbz x0, +18 words (first child)
+        0xD280_0220, // mov x0, #17
+        0xD280_1B88, // mov x8, #220
+        0xD400_0001, // svc #0: fork the second child
+        0xB400_0160, // cbz x0, +11 words (second child), at RESUME
+        0xD100_43FF, // sub sp, sp, #16
+        0x9100_03E1, // mov x1, sp
+        0xD280_0002, // mov x2, #0
+        0xD280_0003, // mov x3, #0
+        0xD280_2088, // mov x8, #260 (wait4)
+        0xD400_0001, // svc #0: wait for the second child
+        0xB940_03E0, // ldr w0, [sp]
+        0x5308_7C00, // lsr w0, w0, #8
+        0xD280_0BA8, // mov x8, #93 (exit)
+        0xD400_0001, // svc #0: exit with the second child's status
+        0xD280_0060, // mov x0, #3 (second child)
+        0xD280_0BA8, // mov x8, #93
+        0xD400_0001, // svc #0
+    ];
+    code.extend(load_imm(0, data)); // first child
+    code.extend(load_imm(1, argv));
+    code.extend([
+        0xD280_0002, // mov x2, #0 (envp = NULL)
+        0xD280_1BA8, // mov x8, #221 (execve)
+        0xD400_0001, // svc #0
+        0xD280_0BA8, // mov x8, #93
+        0xD400_0001, // svc #0
+    ]);
+    assert_eq!(code.len() as u64, WORDS);
+    code.push(u32::from_le_bytes(*b"/p\0\0"));
+    code.push(0);
+    for word in [data, 0] {
+        code.extend([word as u32, (word >> 32) as u32]);
+    }
+
+    // The exec'd program: a branch to RESUME, where it exits 7.
+    let mut other = vec![0xD503_201F; RESUME]; // nop
+    other[0] = 0x1400_000B; // b +11 words
+    other.extend([0xD280_00E0, 0xD280_0BA8, 0xD400_0001]); // mov x0, #7; exit
+    let dir = std::env::temp_dir().join(format!("ounce_task_cache_{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    write_exec(&dir, "p", &tiny_elf(&other));
+
+    let elf = tiny_elf(&code);
+    for tier in TIERS {
+        let opts = Options {
+            tier,
+            root: Some(dir.clone()),
+            ..Options::default()
+        };
+        let r = run(&elf, &["t".to_string()], &opts, &mut Capture::default(), &mut |_| {});
+        assert_eq!(r.stop, Stop::Exited(3), "{tier:?}: {r:?}");
     }
     std::fs::remove_dir_all(&dir).unwrap();
 }
@@ -13762,4 +13970,40 @@ fn mlock_family_runs_on_every_tier() {
         let (r, _) = go(&elf, &["mlock"], tier);
         assert_eq!(r.stop, Stop::Exited(0), "mlock on {tier:?}: {r:?}");
     }
+}
+
+/// Freed addresses are used again: once nothing is left above the last mapping, `mmap` and a moving
+/// `mremap` take a freed span lower in the window instead of failing.
+#[test]
+fn mmap_reuses_freed_addresses_once_the_window_is_used_up() {
+    use super::layout::Layout;
+    use super::syscalls::{Outcome, Process};
+    use crate::mmu::Memory;
+    const SYS_MUNMAP: u64 = 215;
+    const SYS_MREMAP: u64 = 216;
+    const SYS_MMAP: u64 = 222;
+    const BIG: u64 = 1 << 45; // PROT_NONE reservations hold no memory
+    const MAP: u64 = 0x22; // MAP_PRIVATE | MAP_ANONYMOUS
+    let mut proc = Process::new(0x1000);
+    let mut mem = Memory::new();
+    let mut out = Capture::default();
+    let mut call = |nr: u64, args: [u64; 6]| match proc.dispatch(nr, args, &mut mem, &mut out) {
+        Outcome::Return(v) => v,
+        _ => panic!("syscall {nr} did not return"),
+    };
+    let limit = Layout::emulated().mmap_limit;
+    let low = call(SYS_MMAP, [0, BIG, 0, MAP, u64::MAX, 0]) as u64;
+    let page = call(SYS_MMAP, [0, 0x1000, 3, MAP, u64::MAX, 0]) as u64;
+    assert_eq!(page, low + BIG);
+    let rest = limit - (page + 0x1000);
+    assert_eq!(call(SYS_MMAP, [0, rest, 0, MAP, u64::MAX, 0]) as u64, page + 0x1000);
+    assert_eq!(
+        call(SYS_MMAP, [0, 0x1000, 3, MAP, u64::MAX, 0]),
+        -12,
+        "the window is full"
+    );
+    assert_eq!(call(SYS_MUNMAP, [low, BIG, 0, 0, 0, 0]), 0);
+    assert_eq!(call(SYS_MMAP, [0, 0x1000, 3, MAP, u64::MAX, 0]) as u64, low);
+    // The page cannot grow where it is, so it moves into what was freed.
+    assert_eq!(call(SYS_MREMAP, [page, 0x1000, 0x2000, 1, 0, 0]) as u64, low + 0x1000);
 }
