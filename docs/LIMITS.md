@@ -243,8 +243,10 @@ region of those took up to 17 s by element and 23 s in the vector form (measured
 As of M3 Tier-4 also lowers LSE `LD<op>`, `ST<op>` and `SWP` (`B`/`H`/`W`/`X`) and
 `LDAR`/`STLR` (with `LDLAR`/`STLLR`) to an ordinary load and/or store: guest threads run one at a time on one host
 thread and are not switched inside an instruction, so that is atomic for them; parallel guest threads
-([#1096](https://github.com/hffgzktbcc-blip/ounce-core/issues/1096)) would need host atomics. `CAS`/`CASP`,
-exclusives, `LDAPR`/`LDAPUR`/`STLUR`, the other vector structure loads/stores (`LD1`-`LD4`, `ST1`-`ST4`,
+([#1096](https://github.com/hffgzktbcc-blip/ounce-core/issues/1096)) would need host atomics. `CAS`, `LDXR`/`LDAXR`,
+`STXR`/`STLXR` and `CLREX` are lowered too, with the [exclusive monitor](#exclusive-monitor) carried between Tier-4 and
+Tier-3; a thread may be switched between a load-exclusive and its store-exclusive, which then fails. Exclusive pairs,
+`CASP`, `LDAPR`/`LDAPUR`/`STLUR`, the other vector structure loads/stores (`LD1`-`LD4`, `ST1`-`ST4`,
 `LD2R`-`LD4R`), most vector ALU
 classes (including the other FP three-same operations, such as `FADDP`, `FABD`, `FMAX`/`FMIN` and the compares, and
 `FMULX`, half-precision and `FMLAL`/`FMLSL` by element), `Crc32`, crypto, and SVE continue to fall back to Tier-3.
@@ -289,7 +291,8 @@ Each bullet moves text unchanged from the row named in bold.
   independent outside reproduction).
 - Since #1419, `rerun-no-runner.yml` reruns the failed jobs when a CI or Differential verification job was cancelled
   because GitHub never assigned a runner ("not acquired by Runner"), up to four attempts in total (attempts 1-3 are rerun
-  automatically); that capacity rerun adds no coverage and does not change the scope limits above.
+  automatically); that capacity rerun adds no coverage and does not change the scope limits above. A run that has a
+  newer one for the same branch and event is not rerun, because the rerun could cancel the newer one.
 
 ## Known gaps in what the Linux ELF runner and CPU models execute
 
@@ -574,6 +577,11 @@ These were last fully checked against the source at `main` (`6085cad`, 17 Dec 20
 - Pids are never reused.
 - At most 1,024 live guest processes (the main process included) can exist at once; a fork beyond that fails with
   `EAGAIN`, as at a Linux process limit.
+- All of a run's processes may hold 4 GiB of guest memory together: a page that forked processes still share counts
+  once, and each process's page table counts too, as do the program images, the copies of files that shared
+  mappings keep, and the records of mappings and threads. A run that goes over stops with status 73
+  (`budget_exhausted`) and says so. It is checked between scheduler slices, so a run can pass 4 GiB by what one slice
+  or system call adds.
 - `--cpu=native` cannot fork: its address space is one host window that cannot be copied, so `clone` there fails as
   unsupported (a `kill` aimed at another pid there is `ESRCH`, the guest being the only process).
 - `pidfd_open(pid, flags)` is implemented: `pid` must be positive and exist (a live process, or a zombie of any process;
@@ -622,7 +630,8 @@ These were last fully checked against the source at `main` (`6085cad`, 17 Dec 20
   Tier-3, Tier-4 and the interpreter share a decode cache of about 1,048,576 instructions; Tier-4 keeps at most 131,072
   compiled regions and 1,048,576 hot counters.
 - Each is freed whole at its cap, so a program with more hot code than a cap runs slower, not differently.
-- These are caps on counts, not a memory limit on the whole process: guest memory comes on top.
+- These are caps on counts, not a memory limit on the whole process: guest memory (4 GiB at most, see processes) comes
+  on top.
 - Measured on one Apple M3 (peak memory footprint, programs of 1,000,000 and 4,000,000 basic blocks run 6 times,
   [script](../scripts/verify/tier3_memory.sh)): Tier-3 292 MB and 280 MB, Tier-4 357 MB and 348 MB.
 - With hot code (run 70 times) Tier-4's compiled regions cost much more: about 2.3 GB at 500,000 blocks.
@@ -748,7 +757,8 @@ These were last fully checked against the source at `main` (`6085cad`, 17 Dec 20
 
 ### Standard input is empty
 
-- unless you pass `--stdin` or `--stdin=<path>` (64 MiB limit).
+- unless you pass `--stdin` or `--stdin=<path>`. The limit is 64 MiB: a longer input ends `run-elf` with exit status
+  2 before the program starts.
 
 ### `select`/`pselect` (`pselect6`)
 
@@ -902,7 +912,8 @@ Not established at all: running arbitrary ARM64 or Linux applications, and autom
 ## GDB remote debugging (`run-elf --gdb=PORT`)
 
 `run-elf --gdb=PORT` listens on `127.0.0.1` only (port 0 picks a free one, printed on stderr), waits for one debugger
-and runs the guest on the interpreter; asking for another engine is an error. Supported: read and write registers and
+and runs the guest on the interpreter; asking for another engine is an error. There is no access token: whichever
+local user or program connects first gets the session, with the guest's registers and memory and the power to kill it. Supported: read and write registers and
 memory, `stepi`, `continue`, software breakpoints (a PC check, guest memory is never patched), Ctrl-C, detach and kill.
 Not supported: watchpoints, hardware breakpoints, reverse execution, delivering a signal from the debugger, and more
 than one thread (the debugger sees the thread that runs next, and breakpoints apply to every guest thread and
@@ -931,12 +942,22 @@ engine. On macOS, `__PAGEZERO` reserves `0x0..0x100000000`, so static-PIE (`ET_D
 above 4 GiB run natively, while low-address non-PIE `ET_EXEC` binaries (e.g. `0x400000`) stop with exit status 72. What
 it does not do or show:
 
+### One `x18` form is refused.
+
+- A `CASP` with `x18` in a register pair stops the run with a rewrite error, also if the program never reaches it
+  (`casp_keeps_both_registers_of_each_pair`).
+
 ### Static executables only.
 
 - A dynamically linked program (one with `PT_INTERP`), which needs `--root`, is refused with a load error
   (`a_dynamically_linked_program_is_a_load_error`).
 - `--root`, `--deterministic`, `--max-insns`, `--trace-syscalls`, `--dump-regs` and `OUNCE_TRACE_SUMMARY` are refused
   with exit status 2.
+
+### Code that rewrites itself is refused.
+
+- A program that changes a code page the engine has already rewritten (self-modifying code, or a just-in-time compiler
+  reusing a page) stops with exit status 71 (`native rewritten code changed`). The other engines run it.
 
 ### No instruction count.
 

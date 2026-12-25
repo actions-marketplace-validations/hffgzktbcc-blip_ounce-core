@@ -24,6 +24,24 @@ pub const EXIT_LOAD_ERROR: i32 = 72;
 /// Exit status when the instruction budget ran out.
 pub const EXIT_BUDGET: i32 = 73;
 
+/// The most guest memory all of a run's processes may hold together. Each process has its own caps (`mmap`,
+/// `brk`, the image), but forked processes copy pages as they write them, so the run needs one of its own.
+const MAX_GUEST_BYTES: u64 = 4 << 30;
+
+#[cfg(test)]
+thread_local! {
+    /// Lets a test reach the limit without using 4 GiB.
+    static TEST_MAX_GUEST_BYTES: std::cell::Cell<Option<u64>> = const { std::cell::Cell::new(None) };
+}
+
+fn max_guest_bytes() -> u64 {
+    #[cfg(test)]
+    if let Some(limit) = TEST_MAX_GUEST_BYTES.get() {
+        return limit;
+    }
+    MAX_GUEST_BYTES
+}
+
 /// Default guest instruction budget, shared by `run-elf`, `diverge`, `cargo-test` and `ui`.
 pub const DEFAULT_INSTRUCTION_BUDGET: u64 = 2_000_000_000;
 
@@ -1377,6 +1395,8 @@ fn run_traced(
     }
     let layout = Layout::emulated();
     let execfn = argv.first().map(String::as_str).unwrap_or("a.out");
+    // Guest pages this thread already holds are not this run's.
+    let memory_before = crate::mmu::memory::guest_bytes();
     let loaded = match load_program(
         elf_bytes,
         argv,
@@ -1459,6 +1479,21 @@ fn run_traced(
                 format!(
                     "instruction budget of {} exhausted at pc={:#x} (raise with --max-insns=N)",
                     opts.max_instructions, cpu.regs.pc
+                ),
+                EXIT_BUDGET,
+                StopDetail::at("budget_exhausted", &cpu, cpu.regs.pc),
+                engine_name,
+                insns,
+                syscalls,
+            );
+        }
+        // Checked between slices, so a run can pass the limit by what one slice or system call adds.
+        if crate::mmu::memory::guest_bytes().saturating_sub(memory_before) > max_guest_bytes() {
+            break fail(
+                format!(
+                    "guest memory limit of {} MiB, shared by all its processes, exceeded at pc={:#x}",
+                    max_guest_bytes() >> 20,
+                    cpu.regs.pc
                 ),
                 EXIT_BUDGET,
                 StopDetail::at("budget_exhausted", &cpu, cpu.regs.pc),
@@ -2076,6 +2111,23 @@ fn host_cwd_in_root(root: Option<&std::path::Path>) -> Result<String, String> {
 
 const RUN_ELF_USAGE: &str = "usage: ounce-core run-elf <aarch64-linux-ELF> [--cpu=interpreter|tier3|tier4|native] [--max-insns=N] [--trace-syscalls] [--deterministic] [--seed=N] [--dump-regs] [--report-json=<path>] [--stdin[=<path>]] [--root=<dir>] [--inherit-env] [--host-cwd] [--strict-syscalls] [--gdb=PORT] [-- args...]";
 
+/// `--stdin` holds the whole input in memory, so it has a limit.
+const MAX_STDIN_BYTES: u64 = 64 << 20;
+
+/// All of `source`, or an error. A guest given only the first part of its input would report success on it.
+fn read_stdin(source: impl std::io::Read) -> Result<Vec<u8>, String> {
+    use std::io::Read;
+    let mut bytes = Vec::new();
+    source
+        .take(MAX_STDIN_BYTES + 1)
+        .read_to_end(&mut bytes)
+        .map_err(|e| e.to_string())?;
+    if bytes.len() as u64 > MAX_STDIN_BYTES {
+        return Err(format!("the input is over the {} MiB limit", MAX_STDIN_BYTES >> 20));
+    }
+    Ok(bytes)
+}
+
 /// CLI entry: `args` are everything after `run-elf`. Returns the process exit status.
 pub fn cli(args: &[String]) -> i32 {
     let mut opts = Options {
@@ -2148,15 +2200,14 @@ pub fn cli(args: &[String]) -> i32 {
         } else if a == "--dump-regs" {
             dump_regs = true;
         } else if a == "--stdin" || a == "--stdin=-" {
-            use std::io::Read;
-            let mut buf = Vec::new();
-            if let Err(e) = std::io::stdin().take(64 << 20).read_to_end(&mut buf) {
-                eprintln!("run-elf: failed to read stdin: {e}");
-                return 2;
-            }
-            stdin_bytes = buf;
+            stdin_bytes = match read_stdin(std::io::stdin().lock()) {
+                Ok(bytes) => bytes,
+                Err(e) => {
+                    eprintln!("run-elf: failed to read stdin: {e}");
+                    return 2;
+                }
+            };
         } else if let Some(p) = a.strip_prefix("--stdin=") {
-            use std::io::Read;
             let f = match std::fs::File::open(p) {
                 Ok(f) => f,
                 Err(e) => {
@@ -2164,12 +2215,13 @@ pub fn cli(args: &[String]) -> i32 {
                     return 2;
                 }
             };
-            let mut buf = Vec::new();
-            if let Err(e) = f.take(64 << 20).read_to_end(&mut buf) {
-                eprintln!("run-elf: failed to read stdin file '{p}': {e}");
-                return 2;
-            }
-            stdin_bytes = buf;
+            stdin_bytes = match read_stdin(f) {
+                Ok(bytes) => bytes,
+                Err(e) => {
+                    eprintln!("run-elf: failed to read stdin file '{p}': {e}");
+                    return 2;
+                }
+            };
         } else if a.starts_with("--") && path.is_none() {
             eprintln!("run-elf: unknown option '{a}'");
             return 2;
@@ -2421,6 +2473,26 @@ mod fork_tests {
     struct Sink;
     impl Output for Sink {
         fn write(&mut self, _fd: u64, _data: &[u8]) {}
+    }
+
+    /// A run whose processes hold more than the limit stops with status 73 and says why.
+    #[test]
+    fn a_run_over_the_shared_memory_limit_stops_with_the_budget_status() {
+        const FORKPIPE: &[u8] = include_bytes!("../../tests/linux-elf/bin/forkpipe.elf");
+        TEST_MAX_GUEST_BYTES.set(Some(64 << 10));
+        let report = run(
+            FORKPIPE,
+            &["forkpipe".to_string()],
+            &Options::default(),
+            &mut Sink,
+            &mut |_| {},
+        );
+        TEST_MAX_GUEST_BYTES.set(None);
+        let Stop::Failed { status, diagnosis } = &report.stop else {
+            panic!("expected a failed run: {report:?}");
+        };
+        assert_eq!(*status, EXIT_BUDGET, "{report:?}");
+        assert!(diagnosis.starts_with("guest memory limit of 0 MiB"), "{report:?}");
     }
 
     /// `clone` without `CLONE_THREAD` makes a second task: the parent gets the pid in `x0`, the child
