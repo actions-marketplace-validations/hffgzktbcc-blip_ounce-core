@@ -226,22 +226,28 @@ super-block on that step, `sum(insns)` matches `fallback_insns` exactly. As of `
 (`ADC`/`ADCS`/`SBC`/`SBCS`), and `LoadLiteral` (`Wt`/`Xt`/`SW`/`St`/`Dt`/`Qt`) natively. As of M2 it also lowers vector
 loads and stores (`B`/`H`/`S`/`D`/`Q`; unscaled, pre/post-index, register offset, `S`/`D`/`Q` pairs). A `Q` store in
 those forms checks both pages before it writes, one register at a time in a pair, as the interpreter does (`STR Qt`
-with an unsigned immediate offset was already native and still writes its two halves in turn). Vector `EXT` (`.8B`
+with an unsigned immediate offset was already native and still writes its two halves in turn). `LD1R` (every
+arrangement; no offset and post-index) is native; a faulting one changes no register. Vector `EXT` (`.8B`
 and `.16B`, every index) is native too, as are `FMUL`, `FMLA` and `FMLS` by element on `.2S`, `.4S` and `.2D` and their
-scalar `S`/`D` forms (every index). Those by-element forms fall back to Tier-3 while FPCR.RMode, FZ or DN is set and,
-because compiled FP raises no exception flags, once the program has touched `FPSR` (what ran before is
+scalar `S`/`D` forms (every index), and vector `FADD`, `FSUB`, `FMUL`, `FDIV`, `FMLA` and `FMLS` on `.2S`, `.4S` and
+`.2D`. Those FP forms fall back to Tier-3 while FPCR.RMode, FZ or DN is set and, because compiled FP raises no exception
+flags, once the program has touched `FPSR` (what ran before is
 [not recovered](#tier-4-can-under-report-fpsr-exception-flags)); `FMLA`/`FMLS` also fall back on an x86-64 host without
-AVX and FMA3. A block and a region take at most 32 lanes of them (8 `FMLA .4S`), because compile time grows much faster
-than linearly with the lanes in one region, so longer code is split. With operands spread over `v0`-`v31`, in straight
-runs and in blocks with back-edges, the slowest region compiled in 0.12 s and a run of 248 `FMLA .4S` took about 0.4 s;
-without the budget one region of those took up to 17 s (each measured once on a shared x86-64 machine).
+AVX and FMA3. A block and a region take at most 32 lanes of them, counted together (8 `FMLA .4S`), because compile time
+grows much faster than linearly with the lanes in one region, so longer code is split. The cap does not bound compile
+time when other instructions share the region: synthetic 257-instruction regions that mix `FMLA`, vector or by element,
+with loads and stores of `Q` registers took 0.67 s to 2.4 s, against 0.12 s with `NOP`s in their place. With FP
+instructions alone, operands spread over `v0`-`v31`, in straight runs and in blocks with back-edges, the slowest region
+compiled in 0.12 s and a run of 248 `FMLA` or `FMLS .4S`, by element or vector, took under 0.5 s; without the budget one
+region of those took up to 17 s by element and 23 s in the vector form (measured on a shared x86-64 machine).
 As of M3 Tier-4 also lowers LSE `LD<op>`, `ST<op>` and `SWP` (`B`/`H`/`W`/`X`) and
 `LDAR`/`STLR` (with `LDLAR`/`STLLR`) to an ordinary load and/or store: guest threads run one at a time on one host
 thread and are not switched inside an instruction, so that is atomic for them; parallel guest threads
 ([#1096](https://github.com/hffgzktbcc-blip/ounce-core/issues/1096)) would need host atomics. `CAS`/`CASP`,
-exclusives, `LDAPR`/`LDAPUR`/`STLUR`, vector structure loads/stores (`LD1`-`LD4`, `ST1`-`ST4`), most vector ALU
-classes (including `FMULX`, half-precision and `FMLAL`/`FMLSL` by element), `Crc32`, crypto, and SVE continue to fall
-back to Tier-3.
+exclusives, `LDAPR`/`LDAPUR`/`STLUR`, the other vector structure loads/stores (`LD1`-`LD4`, `ST1`-`ST4`,
+`LD2R`-`LD4R`), most vector ALU
+classes (including the other FP three-same operations, such as `FADDP`, `FABD`, `FMAX`/`FMIN` and the compares, and
+`FMULX`, half-precision and `FMLAL`/`FMLSL` by element), `Crc32`, crypto, and SVE continue to fall back to Tier-3.
 
 ## Detail for three long table rows
 
@@ -395,8 +401,8 @@ These were last fully checked against the source at `main` (`6085cad`, 17 Dec 20
   the `BITSET` forms, `REQUEUE`, `CMP_REQUEUE`, `WAKE_OP`), `CLONE_CHILD_CLEARTID` joins, per-thread `TPIDR_EL0`, `gettid`
   and `prctl(PR_SET_NAME)`.
 - A thread runs until it blocks, yields, sleeps while another can run, exits, or has run 20,000 instructions without a
-  system call, so the schedule is the same on every run. An `rt_sigtimedwait` that returns `EAGAIN` also gives the next
-  thread a turn, so that a zero-timeout loop lets the sender run.
+  system call, so the schedule is the same on every run. An `rt_sigtimedwait` or signalfd `read` that returns `EAGAIN`
+  also gives the next thread a turn, so that a polling loop lets the sender run.
 - `run-elf --seed=N` replaces that fixed creation-order choice with a seeded one among the runnable threads: the same
   seed replays the same interleaving and a different seed explores a different one (reproducible race exploration),
   while the quantum, blocking and wake rules are unchanged; without the flag the schedule is exactly the old one.
@@ -418,20 +424,22 @@ These were last fully checked against the source at `main` (`6085cad`, 17 Dec 20
 - Thread ids are never reused, so once they run out at `u32::MAX` a further `clone` also fails with `EAGAIN`.
 - Not supported: `clone3` (ENOSYS; glibc falls back to `clone`), PI futexes, robust-futex recovery
   (`set_robust_list` returns 0, or EINVAL for a size other than 24, but the list is never walked at thread exit, so no
-  mutex is marked `FUTEX_OWNER_DIED`), restartable sequences (`rseq` returns ENOSYS, as on a kernel built without
-  `CONFIG_RSEQ`; no registration is kept and no `cpu_id` is written), and `signalfd4`.
+  mutex is marked `FUTEX_OWNER_DIED`), and restartable sequences (`rseq` returns ENOSYS, as on a kernel built without
+  `CONFIG_RSEQ`; no registration is kept and no `cpu_id` is written).
 - Each thread owns its signal mask (inherited on `clone(CLONE_THREAD)`), its `sigaltstack` (starts `SS_DISABLE` on new
   threads, matching Linux 6.18.65), and its `tgkill`/`tkill` queue; raised signals with guest handlers are delivered to
   the targeted thread (or an unblocked thread for process-directed signals) at syscall and slice boundaries on every
-  engine (`mt_signals.elf`). Blocked `read`/`futex`/`ppoll` calls are still not interrupted by a raised signal.
+  engine (`mt_signals.elf`). Blocked `read`/`futex`/`ppoll` calls are still not interrupted by a raised signal (a `read`
+  of a signalfd is, and so is a waiting `pselect6` or `epoll_pwait`).
 - `rt_sigtimedwait` (`sigwait`, `sigwaitinfo`, `sigtimedwait`) takes a signal from the thread's queue or the process's,
   in Linux's order, with its `siginfo`. A process-directed signal goes to the first thread in creation order that waits
   for it or does not block it, and a handled signal that is not waited for ends the wait with `EINTR` (`sigwait.elf`).
 - A `sigtimedwait` timeout ends the wait at the next system call or slice boundary after the guest clock passes it. When
   no guest task can run, timed `futex`, `pselect6` and `epoll_pwait` waits expire first, then the clock moves to the
   earliest `sigtimedwait` timeout or `SIGALRM` that ends a wait; so a long `futex` timeout can end before a shorter
-  `sigtimedwait` one. A `nanosleep` that nothing else can run beside holds both up until it returns. A wait that nothing
-  can end stops the run as a deadlock, where Linux hangs.
+  `sigtimedwait` one, and another process's long timeout can run out before an alarm that would end a `pselect6` or
+  `epoll_pwait` sooner. A `nanosleep` that nothing else can run beside holds both up until it returns. A wait that
+  nothing can end stops the run as a deadlock, where Linux hangs.
 - Under `--deterministic` each process has its own virtual clock, moved by its own sleeps and by the run's retired
   instructions (one nanosecond each). Another process's sleeps do not bring a waiting process's timeout or alarm nearer,
   so it can take a signal that Linux would send only after them. `CLOCK_MONOTONIC` does not count the instructions, so
@@ -441,13 +449,36 @@ These were last fully checked against the source at `main` (`6085cad`, 17 Dec 20
   handler.
 - Linux can also end a second thread's wait for the same process-directed signal with `EINTR` (seen on `x86_64` Linux
   6.18); here that wait goes on.
+- A signalfd (`signalfd4`) `read`, `readv` or `preadv2` takes signals in the mask from the thread's queue and the
+  process's, in the `sigtimedwait` order, one 128-byte `signalfd_siginfo` each, and runs no handler for them. A blocking
+  one waits for a signal as `sigtimedwait` does; a delivered handler ends it with `EINTR`, or with `SA_RESTART` has it
+  run again (`signalfd.elf`). `dup` and forked processes share the mask, and each reader sees its own signals.
+- `ppoll` does not wait here. One that finds nothing ready, has a timeout other than zero or none at all, and asks about
+  a signalfd (for any events) or an epoll instance that watches one stops the run as unimplemented. `pselect6` and
+  `epoll_pwait` wait. When no other thread can run, the clock moves to a `SIGALRM` that a signalfd in them would read
+  (every thread blocks it, or its default action ends the process), or that ends their wait.
+- A handled signal ends a waiting `pselect6` or `epoll_pwait` with `EINTR`, also with `SA_RESTART` (`waitintr.elf`). The
+  call's signal mask is in force while it waits, and the thread's own comes back after the handler. `epoll_pwait` also
+  ends for an ignored signal that was pending and that its mask unblocks, as in Linux. A call that does not wait does not
+  apply its mask, so a `pselect6` with a zero timeout returns 0 where Linux returns `EINTR` for such a pending handled
+  signal. A process-directed signal whose thread cannot take it (one blocked in `futex`) runs its handler on the waiting
+  thread, and a call that was already waiting then runs again with its whole timeout.
+- A signalfd `read` or `readv` with a buffer outside the 48-bit user address space is `EFAULT` before its length or the
+  pending signals are looked at, and takes no signal.
+- Linux keeps a list of an epoll instance's ready watches, filled as signals arrive and pruned as threads look, where
+  this layer asks what the calling thread can read. So an `epoll_pwait`, `ppoll` or `pselect6` that asks an instance
+  about a readable signalfd stops the run as unimplemented in these cases: the process has had a second thread and only
+  signals sent to a thread (`tgkill`, `pthread_kill`, `raise`) make it readable, which also stops a thread waiting for a
+  `pthread_kill` to itself, where Linux reports it; another process added the watch (Linux ties it to that process's
+  signals); or another process has asked the instance about it.
+- A `signalfd4` mask change while another process's read of that signalfd is blocked stops the run too.
 - NUMA memory policy syscalls (`mbind`, `get_mempolicy`, `set_mempolicy`, `set_mempolicy_home_node`) return `ENOSYS`, as
   on a kernel built without `CONFIG_NUMA`.
-- `epoll` (`epoll_create1`, `epoll_ctl`, `epoll_pwait`) watches pipes, sockets, eventfds, timerfds and the standard
-  streams, level-triggered and one-shot only: `EPOLLET` and an epoll instance inside another are `EINVAL` with one note on
-  stderr, so an event loop that needs edge triggering (Go, Rust's `mio`) cannot use it.
+- `epoll` (`epoll_create1`, `epoll_ctl`, `epoll_pwait`) watches pipes, sockets, eventfds, timerfds, signalfds and the
+  standard streams, level-triggered and one-shot only: `EPOLLET` and an epoll instance inside another are `EINVAL` with
+  one note on stderr, so an event loop that needs edge triggering (Go, Rust's `mio`) cannot use it.
 - Ready entries are listed in the order they were added and one that has reported goes to the back, where Linux lists
-  them in the order they became ready; the signal mask of `epoll_pwait` is checked but not applied; `epoll_pwait2` is not
+  them in the order they became ready; `epoll_pwait` applies its signal mask only when it waits; `epoll_pwait2` is not
   implemented.
 - `membarrier` accepts `GLOBAL`, `GLOBAL_EXPEDITED`, `PRIVATE_EXPEDITED` and their registrations and does nothing, since
   no two guest threads run at once; `PRIVATE_EXPEDITED` without registration is `EPERM`, and the `SYNC_CORE` and `RSEQ`
@@ -507,12 +538,13 @@ These were last fully checked against the source at `main` (`6085cad`, 17 Dec 20
   disposition then in force);
 - `SIG_IGN` or `SA_NOCLDWAIT` also makes the kernel auto-reap the exiting child, so `wait4` blocks while a child still
   runs and then reports `ECHILD` (a zombie the parent already had stays waitable).
-- Limits: a parent blocked in `read`, `futex`, `ppoll`/`pause` or a similar wait is not woken by it, as for `SIGALRM`;
+- Limits: a parent blocked in `read` (other than of a signalfd), `futex`, `ppoll`/`pause` or a similar wait is not woken
+  by it, as for `SIGALRM` (a waiting `pselect6` or `epoll_pwait` is);
 - tasks switch when one blocks or exits, and also when a guest polls for another process - a `wait4` or `waitid` with
   `WNOHANG` that found nothing to reap, a `waitid(P_PIDFD)` that returned `EAGAIN`, a `kill(pid, 0)` that found another
-  guest process, an `rt_sigtimedwait` that returned `EAGAIN`, `sched_yield`, or a completed `nanosleep`/`clock_nanosleep`
-  hands the CPU to the next runnable task - so a poll loop lets its child run, but a parent that spins on plain
-  instructions never does;
+  guest process, an `rt_sigtimedwait` or signalfd `read` that returned `EAGAIN`, `sched_yield`, or a completed
+  `nanosleep`/`clock_nanosleep` hands the CPU to the next runnable task - so a poll loop lets its child run, but a
+  parent that spins on plain instructions never does;
 - a `SIGCHLD` disposition of `SIG_IGN`, or `SA_NOCLDWAIT`, makes the kernel reap an exiting child itself, as Linux's
   `do_notify_parent` does (a child cloned with another exit signal is not affected): no zombie stays, so a later
   `wait4`/`waitid` blocks while a child still runs and then says `ECHILD`, and `kill(pid, 0)` on the gone child is
@@ -523,7 +555,8 @@ These were last fully checked against the source at `main` (`6085cad`, 17 Dec 20
 - `kill` and `rt_sigqueueinfo` (`sigqueue`) aimed at another guest process resolve against the task table: a live target
   gets the signal, a default-terminate action (`SIGKILL` included, which no handler can take) ends it at once — its parent
   reaps the signalled wait status and gets the `CLD_KILLED` exit signal above — while a handler or a blocked signal waits
-  for the target's next syscall boundary and a blocked `read`/`futex`/`ppoll` is not interrupted (the `SIGALRM` limit).
+  for the target's next syscall boundary and a blocked `read`/`futex`/`ppoll` is not interrupted (the `SIGALRM` limit; a
+  signalfd `read` is).
 - A pid that neither lives nor lingers as an unreaped child is `ESRCH`; a zombie's pid answers 0 and drops the signal,
   as on Linux.
 - Process groups and sessions are only data for the caller: the first process leads group and session 1, a forked child
@@ -596,8 +629,8 @@ These were last fully checked against the source at `main` (`6085cad`, 17 Dec 20
 
 ### Tier-4 can under-report `FPSR` exception flags.
 
-- Compiled FP raises no flags: scalar arithmetic, fused multiply-add, square root, compares and conversions, and
-  `FMUL`/`FMLA`/`FMLS` by element.
+- Compiled FP raises no flags: scalar arithmetic, fused multiply-add, square root, compares and conversions,
+  `FMUL`/`FMLA`/`FMLS` by element, and vector `FADD`/`FSUB`/`FMUL`/`FDIV`/`FMLA`/`FMLS`.
 - Flags raised only by compiled code before the program first accesses `FPSR` are lost, so that first `MRS FPSR` can
   read too few. A loop that first overflows after it has been compiled reads `0x14` (OFC, IXC) on the interpreter,
   Tier-3 and `qemu-aarch64`, and `0` on Tier-4.
@@ -696,9 +729,12 @@ These were last fully checked against the source at `main` (`6085cad`, 17 Dec 20
   reserves nothing), `sync`, `syncfs` and `close_range` (`CLOSE_RANGE_UNSHARE` has no effect: threads keep one descriptor
   table) work.
 - `alarm`, `setitimer` and `getitimer` work for `ITIMER_REAL`: `SIGALRM` is noticed at system calls and at least every
-  200,000 instructions, and it cuts short `nanosleep`, `clock_nanosleep` and `pause` with `EINTR`.
-- It does not interrupt a blocked `read` or `futex` wait, a sleep while another thread can run, or `ppoll` with
-  descriptors or a timeout.
+  200,000 instructions, and it cuts short `nanosleep`, `clock_nanosleep` and `pause`, and a waiting `pselect6` or
+  `epoll_pwait`, with `EINTR`.
+- It does not interrupt a blocked `read` (other than of a signalfd) or `futex` wait, a sleep while another thread can
+  run, or `ppoll` with descriptors or a timeout.
+- With several threads, a `SIGALRM` that one thread takes can also make another thread's `pause` or `nanosleep` return
+  `EINTR` with no handler run on that thread, where Linux leaves it waiting.
 - With `--deterministic` the timer counts one nanosecond per instruction on top of the virtual clock, so in a loop with
   no system call the engines can run the handler at different instructions.
 - Arming `ITIMER_VIRTUAL` or `ITIMER_PROF` stops the run; `ITIMER_REAL`'s `SIGALRM` handler is delivered to an unblocked
@@ -717,11 +753,13 @@ These were last fully checked against the source at `main` (`6085cad`, 17 Dec 20
 ### `select`/`pselect` (`pselect6`)
 
 - answer for the descriptors above as Linux 7.0 does (`tests/linux-elf/src/select_kat.c`) and, unlike `ppoll`, wait: for
-  another guest thread, a timerfd in the read set or the timeout.
+  another guest thread, a timerfd in the read set, a `SIGALRM` for a signalfd in it, a handled signal (`EINTR`), or the
+  timeout.
 - The limits: a timeout runs out only once no other guest thread can run (as for timed futex waits), so a program with a
   thread that never blocks can wait past it;
 - the time left in the timeout is not reduced by time spent waiting for another thread;
-- the signal mask is checked but not applied, so a pending signal that `pselect` would unblock does not interrupt it;
+- the signal mask is applied only while the call waits, so a pending signal that it unblocks does not interrupt a call
+  with a zero timeout;
 - and the descriptor table that bounds `nfds` does not stay large after a high descriptor is closed.
 
 ### Scheduler, priority and identity queries
@@ -808,9 +846,6 @@ These were last fully checked against the source at `main` (`6085cad`, 17 Dec 20
   words of these encodings that qemu runs. Counts, from a local run that is not committed: 134,688 words
   enumerated against the decoder, and 64,738 defined words (438,720 executions) with identical results. The `sve-kat`
   harness now includes these forms.
-- Known difference from `qemu-aarch64` in the older vector-operand FP forms: with `FPCR.FZ` or `FZ16` set, half-precision
-  `FSQRT`, `FCM*`, `FMAX`/`FMIN` (and `NM`) and the FP reductions follow `FZ` where they should follow `FZ16`, and
-  single- and double-precision `FCM*`, `FMAX`/`FMIN` and reductions do not set `FPSR.IDC` when they flush an input.
 - The SVE2 bitwise ternary instructions `EOR3`, `BCAX`, `BSL`, `BSL1N`, `BSL2N` and `NBSL`, the
   absolute-difference-and-accumulate pair `SABA`/`UABA`, and the predicated halving adds and subtracts
   `SHADD`/`UHADD`/`SHSUB`/`UHSUB`/`SRHADD`/`URHADD`/`SHSUBR`/`UHSUBR`, and the predicated saturating adds and subtracts
@@ -929,7 +964,8 @@ it does not do or show:
   `a_raised_signal_with_a_handler_and_two_threads_delivers_to_the_target_thread`,
   `raised_signals_and_brk_reach_guest_handlers_on_every_tier`).
 - Delivery happens at syscall return (`rt_sigreturn` included), thread switches, and slice boundaries; blocked `read`,
-  `futex`, and `ppoll` calls are not interrupted.
+  `futex`, and `ppoll` calls are not interrupted (a `read` of a signalfd is, and so is a waiting `pselect6` or
+  `epoll_pwait`).
 - `--cpu=native` delivers raised signals the same way but not a `BRK`'s `SIGTRAP`
   (`raised_signals_reach_guest_handlers_natively_but_brk_does_not`).
 - Synchronous `SIGILL`, `SIGBUS`, and guarded `SIGSEGV` faults reach guest handlers natively
