@@ -233,10 +233,33 @@ impl Cpu {
     /// Fetches, basic-block JIT-compiles/looks up, and executes a single AArch64 instruction, then folds the
     /// floating-point exception flags it raised into `FPSR`.
     pub fn step(&mut self, mmu: &mut Memory) -> Result<StepResult, CpuError> {
-        if self.counter_hz == 1_000_000_000 && self.counter_started.is_none() {
-            self.counter_ticks = self.counter_ticks.wrapping_add(1);
-        }
+        self.counter_ticks = self.counter_ticks.wrapping_add(self.ticks_per_instruction());
+        self.step_unticked(mmu)
+    }
+
+    /// What one instruction adds to the virtual counter: 1 where it counts instructions (`--deterministic`), 0 where
+    /// it follows the host clock or a fixed frequency.
+    #[inline(always)]
+    pub(super) fn ticks_per_instruction(&self) -> u64 {
+        u64::from(self.counter_hz == 1_000_000_000 && self.counter_started.is_none())
+    }
+
+    /// `step` for a block engine that has already ticked the counter for this instruction.
+    pub(super) fn step_unticked(&mut self, mmu: &mut Memory) -> Result<StepResult, CpuError> {
         let (res, check_fp) = self.step_inner_with_fp_flag(mmu);
+        self.finish_step(res, check_fp)
+    }
+
+    /// `step_unticked` for a block engine that holds the decoded instruction. The engine has checked the landing pad,
+    /// and drops its copy when the code is written, as the interpreter's own cache does.
+    pub(super) fn step_decoded(&mut self, inst: Instruction, mmu: &mut Memory) -> Result<StepResult, CpuError> {
+        let mut check_fp = true;
+        let res = self.execute_decoded(self.regs.pc, inst, mmu, &mut check_fp);
+        self.finish_step(res, check_fp)
+    }
+
+    #[inline(always)]
+    fn finish_step(&mut self, res: Result<StepResult, CpuError>, check_fp: bool) -> Result<StepResult, CpuError> {
         if check_fp {
             let raised = softfp::take_flags();
             if raised != 0 {
@@ -302,7 +325,18 @@ impl Cpu {
                 return Err(CpuError::BranchTarget { pc, btype });
             }
         }
-        let mut inst = self.jit.fetch_or_compile_pc(pc, mmu)?;
+        let inst = self.jit.fetch_or_compile_pc(pc, mmu)?;
+        self.execute_decoded(pc, inst, mmu, check_fp)
+    }
+
+    /// Runs `inst`, already decoded from the instruction at `pc`, which is where the PC is.
+    fn execute_decoded(
+        &mut self,
+        pc: u64,
+        mut inst: Instruction,
+        mmu: &mut Memory,
+        check_fp: &mut bool,
+    ) -> Result<StepResult, CpuError> {
         *check_fp = Self::may_raise_fp_flags(&inst);
         if let Instruction::LoadStoreRcpc {
             rt,

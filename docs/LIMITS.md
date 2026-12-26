@@ -150,7 +150,7 @@ does **not** show.
 - One GitHub `ubuntu-24.04-arm` run of four single-threaded drivers.
 - Only Tier-4 ran the full sizes; the interpreter and Tier-3 ran 1/16 sizes.
 - Correctness only, no speed claim.
-- Each workload fits under `run-elf`'s memory limits (1 GiB `mmap` in total, 512 MiB per `mmap` call, 512 MiB `brk`
+- Each workload fits under `run-elf`'s memory limits (1 GiB `mmap` in total, 512 MiB `brk`
   growth); a program needing more fails with `ENOMEM`.
 - `mremap` with `MREMAP_MAYMOVE` can move `brk` pages, as on Linux, and the moved block then counts toward the 1 GiB
   `mmap` total.
@@ -423,7 +423,9 @@ These were last fully checked against the source at `main` (`6085cad`, 17 Dec 20
   so instruction counts differ.
 - A futex is its address together with `FUTEX_PRIVATE_FLAG`, as on Linux: private and shared waiters on one word are
   woken apart, and the kernel's own wakes (`CLONE_CHILD_CLEARTID`, the robust list) are shared ones (`futexkeys.elf`).
-  A shared futex does not reach another process.
+  A shared futex on a `MAP_SHARED` page belongs to the page, so a wake reaches waiters in every process that maps it
+  (`shmfork.elf`); on other memory it reaches only the waking process, `CLONE_VM` children included. A
+  `FUTEX_REQUEUE` that would move another process's waiters stops the run as unimplemented.
 - When no guest task can run (every thread of every forked process waits), timed waits expire at once; with none timed
   the run stops as a deadlock (`budget_exhausted`, status 73, diagnosis `deadlock: ...`). Timeouts that are pending
   together run out in thread order, not in the order of their deadlines, and each then takes its full time.
@@ -435,19 +437,17 @@ These were last fully checked against the source at `main` (`6085cad`, 17 Dec 20
 - Thread ids are never reused, so once they run out at `u32::MAX` a further `clone` also fails with `EAGAIN`.
 - Robust futex lists work as on Linux (`tests/linux-elf/src/robust.c`): `set_robust_list` keeps a head for each
   thread, `get_robust_list` reads it, and when a thread exits, or its process exits, is killed or execs, every listed
-  futex the thread still owns is marked `FUTEX_OWNER_DIED` and one waiter is woken. A process shares no anonymous
-  `MAP_SHARED` memory with a forked child, and a futex wake reaches only the waking process's own threads, so robust
-  mutexes shared between processes work only where the owner has ended before another process locks: in a shared file
-  mapping or under `CLONE_VM`. Across processes, thread ids are not unique (a forked child's second thread can have
-  another process's pid). Checked with glibc 2.39's `tst-robust1` to `tst-robust11`; `qemu-aarch64` answers
-  `set_robust_list` with `ENOSYS`, so the reference was real `x86_64` Linux 6.18.
+  futex the thread still owns is marked `FUTEX_OWNER_DIED` and one waiter is woken. A robust mutex in `MAP_SHARED`
+  memory works between processes (`shmfork.elf`). Checked with glibc 2.39's `tst-robust1` to `tst-robust11`,
+  `tst-robust-fork` and `tst-robustpi8`; `qemu-aarch64` answers `set_robust_list` with `ENOSYS`, so the reference was
+  real `x86_64` Linux 6.18.
 - PI futexes (`FUTEX_LOCK_PI`, `LOCK_PI2`, `TRYLOCK_PI`, `UNLOCK_PI`) behave and fail as on Linux between the threads
   of one process (`tests/linux-elf/src/pifutex.c`). There are no thread priorities, so nothing is inherited: the lock
   goes to the longest waiter. A lock whose owner is a thread of another live process stops the run as unimplemented
   (status 70). `FUTEX_WAIT_REQUEUE_PI` and `FUTEX_CMP_REQUEUE_PI` return `ENOSYS`, and a blocked `FUTEX_LOCK_PI` is not
   interrupted by a signal. Checked with glibc 2.39's `tst-mutexpi*` and `tst-robustpi*`: all `robustpi` tests pass, and
-  the `mutexpi` tests that fail need one of these: a lock shared with a forked child (`4`, `9`), a timeout that moves
-  the clock to its deadline (`5`, `11`), `pthread_cancel` of a blocked thread (`8`), or `CLOCK_REALTIME_COARSE` (`10`).
+  the `mutexpi` tests that fail need one of these: a lock held by a thread of another process (`9`), a timeout that
+  moves the clock to its deadline (`5`, `11`), or `pthread_cancel` of a blocked thread (`8`).
 - Not supported: `clone3` (ENOSYS; glibc falls back to `clone`), and restartable sequences (`rseq` returns
   ENOSYS, as on a kernel built without `CONFIG_RSEQ`; no registration is kept and no `cpu_id` is written).
 - Each thread owns its signal mask (inherited on `clone(CLONE_THREAD)`), its `sigaltstack` (starts `SS_DISABLE` on new
@@ -577,8 +577,9 @@ These were last fully checked against the source at `main` (`6085cad`, 17 Dec 20
 - tasks switch when one blocks or exits, and also when a guest polls for another process - a `wait4` or `waitid` with
   `WNOHANG` that found nothing to reap, a `waitid(P_PIDFD)` that returned `EAGAIN`, a `kill(pid, 0)` that found another
   guest process, an `rt_sigtimedwait` or signalfd `read` that returned `EAGAIN`, `sched_yield`, or a completed
-  `nanosleep`/`clock_nanosleep` hands the CPU to the next runnable task - so a poll loop lets its child run, but a
-  parent that spins on plain instructions never does;
+  `nanosleep`/`clock_nanosleep` hands the CPU to the next runnable task - so a poll loop lets its child run. A
+  process with `MAP_SHARED` memory also hands it on every 1,000,000 instructions, since it may be waiting on that
+  memory alone; one without such memory that spins on plain instructions never does;
 - a `SIGCHLD` disposition of `SIG_IGN`, or `SA_NOCLDWAIT`, makes the kernel reap an exiting child itself, as Linux's
   `do_notify_parent` does (a child cloned with another exit signal is not affected): no zombie stays, so a later
   `wait4`/`waitid` blocks while a child still runs and then says `ECHILD`, and `kill(pid, 0)` on the gone child is
@@ -612,9 +613,7 @@ These were last fully checked against the source at `main` (`6085cad`, 17 Dec 20
     no terminal sends them;
   - there is no `/proc/<pid>/status` to read a child's state from.
 - `tgkill`/`tkill` still reach only the caller's own threads.
-- Pids and thread ids come from separate counters, so in a multi-thread process a forked child's pid can equal one of
-  its thread ids, and `kill`/`tkill` aimed at that pid reach the process instead of the child.
-- Pids are never reused.
+- Pids and thread ids come from one counter, as on Linux, and are never reused.
 - At most 1,024 live guest processes (the main process included) can exist at once; a fork beyond that fails with
   `EAGAIN`, as at a Linux process limit.
 - All of a run's processes may hold 4 GiB of guest memory together: a page that forked processes still share counts
@@ -706,10 +705,12 @@ These were last fully checked against the source at `main` (`6085cad`, 17 Dec 20
   than opened anew. `/dev/fd` itself cannot be listed, and `readlink` does not answer for these links.
 - Other paths fail with `ENOENT` unless `run-elf --root=DIR` is given: then they name files under `DIR`, read-only
   (writes and creates are `EROFS`; `stat` reports the host permission bits, `0444` for files and `0555` for directories on
-  a host without them, while `access(X_OK)` on a file is still `EACCES`), resolved as in a chroot: ounce-core walks each
+  a host without them, where `access(X_OK)` on a file is therefore `EACCES`; elsewhere `X_OK` follows the owner's
+  execute bit), resolved as in a chroot: ounce-core walks each
   path one component at a time, reads symlinks itself and resolves an absolute target from `DIR` and a relative one from
   the link's directory, and `..` stops at `DIR`, so no path or link reaches the host outside it (at most 40 links per
-  lookup, then `ELOOP`).
+  lookup, then `ELOOP`). A program that is itself inside `DIR` gets its path there as `argv[0]`, not the host path
+  `run-elf` was given, so that it can start itself again.
 - `newfstatat` with `AT_SYMLINK_NOFOLLOW` reports a link itself, `readlinkat` returns its text and `O_NOFOLLOW` on a
   link is `ELOOP`.
 - `getdents64` also lists `/tmp`, `/var/tmp` and `/dev` (`.`, `..`, `null`, `random`, `shm`, `urandom`, `zero`; `/dev` is a read-only
@@ -854,17 +855,22 @@ These were last fully checked against the source at `main` (`6085cad`, 17 Dec 20
   `--root=DIR`: ounce-core loads it at `0x3f0000000000`, passes `AT_BASE`, `AT_ENTRY` and `AT_PHDR`, and starts it, and it
   relocates the program and itself.
 - The interpreter loads the program's shared libraries from `--root` with `mmap` of a file descriptor.
-- A file mapping is a copy of the file made by `mmap` (`MAP_PRIVATE`; a read-only `MAP_SHARED` mapping is the same copy,
-  so it does not see later writes to the file);
+- A file mapping is a copy of the file made by `mmap` (`MAP_PRIVATE`; a `MAP_SHARED` mapping of a descriptor not open
+  for writing is the same copy, so it does not see later writes to the file, other processes' stores included);
 - a page wholly past the end of the file raises `SIGBUS` (`BUS_ADRERR`) and the rest of the last file page reads as
   zeros, as on Linux, but the end of the file is the one at the time of `mmap` (growing the file later leaves those pages
   raising `SIGBUS`, where Linux would read them), and `mremap` of a mapping with such pages returns `EFAULT`;
 - a `MAP_SHARED` mapping of a descriptor open for reading and writing is also a copy, merged with the file before and
-  after every system call, so stores reach `read`/`pread` and `write`/`pwrite` reaches the mapping (`msync` has nothing
-  left to do and returns its argument errors).
-- Where one copy per mapping cannot be coherent the run stops as unsupported: a second mapping of that file while such a
+  after every system call and change of process, so stores reach `read`/`pread` and `write`/`pwrite` reaches the
+  mapping (`msync` has nothing left to do and returns its argument errors).
+- `MAP_SHARED` memory stays shared across `fork`, anonymous or of such a descriptor, and two processes that each map a
+  page of one file see one page. Only one guest process runs at a time, so each sees what the others stored when it
+  next runs.
+- Where this cannot be coherent the run stops as unsupported: a second mapping of that file in one process while such a
   mapping is or has been writable (in either order, even of other pages, and including a later `mprotect` to
-  `PROT_WRITE`), a change of the file's size (`ftruncate`, an appending `write`, `O_TRUNC`), and `mremap` of the mapping.
+  `PROT_WRITE`), a change of the file's size (`ftruncate`, an appending `write`, `O_TRUNC`), `mremap` of a file mapping
+  of this kind, and `mremap` that grows a shared anonymous one. A forked child that maps the file again while it still
+  has the inherited mapping is such a second mapping (Python's `shared_memory.SharedMemory(name)` in a forked worker).
 - The merge reads every such mapped page at every system call, so a large mapping makes system calls slow.
 - Alpine 3.20's `apk --version`, which loads `libapk`, `libssl`, `libcrypto` and `libz`, runs on all three engines.
 - Ubuntu 24.04's dynamically linked `aarch64-linux-gnu` `/bin/echo`, `/bin/cat`, `/usr/bin/tr`, `/usr/bin/wc`,
@@ -934,6 +940,23 @@ These were last fully checked against the source at `main` (`6085cad`, 17 Dec 20
   `SQDMLALB`/`SQDMLALT`/`SQDMLSLB`/`SQDMLSLT`, and the saturating extract narrow
   `SQXTNB`/`SQXTNT`/`UQXTNB`/`UQXTNT`/`SQXTUNB`/`SQXTUNT` (all three source sizes), and the shift right narrow
   `SHRNB`/`SHRNT`/`RSHRNB`/`RSHRNT`/`SQSHRNB`/`SQSHRNT`/`SQRSHRNB`/`SQRSHRNT`/`UQSHRNB`/`UQSHRNT`/`UQRSHRNB`/`UQRSHRNT`/`SQSHRUNB`/`SQSHRUNT`/`SQRSHRUNB`/`SQRSHRUNT` (all three source sizes and every shift amount), and the narrowing adds and subtracts `ADDHNB`/`ADDHNT`/`RADDHNB`/`RADDHNT`/`SUBHNB`/`SUBHNT`/`RSUBHNB`/`RSUBHNT` (all three source sizes), and the shift left long `SSHLLB`/`SSHLLT`/`USHLLB`/`USHLLT` (all three source sizes and every shift amount), and the shift right and accumulate `SSRA`/`USRA`/`SRSRA`/`URSRA` and shift and insert `SRI`/`SLI` (all four element sizes and every shift amount), and the polynomial multiply long `PMULLB`/`PMULLT` (H from B and D from S), also run (the first SVE2 pieces; the rest of SVE2 is not built).
+- The predicated unary instructions `SXTB`/`SXTH`/`SXTW`/`UXTB`/`UXTH`/`UXTW`, `CLS`, `CLZ`, `CNT`, `CNOT`, `NOT`,
+  `REVB`/`REVH`/`REVW` and `RBIT` also run on all three.
+- The predicated shifts by vector `ASR`, `LSR` and `LSL`, their reversed forms `ASRR`, `LSRR` and `LSLR`, and the forms
+  that take 64-bit shift amounts also run on all three.
+- The gather loads and scatter stores (`LD1*` and `ST1*` with vector addresses), except the first-faulting and
+  non-temporal ones, also run on all three. A scatter store that faults writes nothing.
+- The bitwise reductions `ORV`, `EORV` and `ANDV` also run on all three.
+- `LASTA`, `LASTB`, `CLASTA` and `CLASTB` also run on all three.
+- The SVE2 `HISTSEG`, `HISTCNT`, `MATCH` and `NMATCH` also run on all three.
+- `CPY` from a general or SIMD&FP register (`MOV Zd.T, Pg/M, ...`) and predicate `SEL` also run on all three.
+- The unpredicated `MUL`, `SMULH`, `UMULH`, `SQADD`, `UQADD`, `SQSUB` and `UQSUB` on vectors, and the SVE2
+  two-register `TBL` and `TBX`, also run on all three.
+- The multi-register loads and stores `LD2`, `LD3`, `LD4`, `ST2`, `ST3` and `ST4` (B, H, W, D, immediate and register
+  offsets) also run on all three. A store among them that faults writes nothing.
+- The load-and-broadcast instructions `LD1RB` to `LD1RD` (signed forms too) and `LD1RQB`/`H`/`W`/`D` also run on all
+  three.
+- The predicated `SDIV`, `UDIV`, `SDIVR`, `UDIVR`, `SUBR`, `SABD`, `UABD`, `SMULH` and `UMULH` also run on all three.
 - The SVE2 pointer overlap predicates `WHILEWR` and `WHILERW` also run on all three. For pointers less than one element
   apart but not equal they follow the Arm pseudocode (every element active); `qemu-aarch64` 8.2.2 makes none active
   there. The `sve-kat` harness includes these cases, so CI compares them with its `ubuntu-24.04-arm` runner.
