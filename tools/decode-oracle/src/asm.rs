@@ -1656,6 +1656,10 @@ mod sve {
     }
 
     pub fn spellings(debug: &str) -> Option<Vec<String>> {
+        // The one variant with no fields.
+        if debug == "SetFfr" {
+            return Some(one("setffr", &[]));
+        }
         let (variant, rest) = debug.split_once(" { ")?;
         let body = rest.strip_suffix(" }")?;
         let f = Fields(body.split(", ").filter_map(|kv| kv.split_once(": ")).collect());
@@ -1719,11 +1723,16 @@ mod sve {
                 one(if f.b("set_flags")? { "ptrues" } else { "ptrue" }, &ops)
             }
             "While" => {
-                let m = match (f.b("unsigned")?, f.b("eq")?) {
-                    (false, false) => "whilelt",
-                    (false, true) => "whilele",
-                    (true, false) => "whilelo",
-                    (true, true) => "whilels",
+                // In the decrementing forms `eq` marks the strict comparison, the reverse of the incrementing ones.
+                let m = match (f.b("down")?, f.b("unsigned")?, f.b("eq")?) {
+                    (false, false, false) => "whilelt",
+                    (false, false, true) => "whilele",
+                    (false, true, false) => "whilelo",
+                    (false, true, true) => "whilels",
+                    (true, false, false) => "whilege",
+                    (true, false, true) => "whilegt",
+                    (true, true, false) => "whilehs",
+                    (true, true, true) => "whilehi",
                 };
                 let sf = f.b("sf")?;
                 one(
@@ -1785,6 +1794,67 @@ mod sve {
                 let pred = if load { merge(pg, false) } else { pn(pg) };
                 one(m, &[format!("{{{}}}", z(f.u("zt")?, f.u("esize")?)), pred, address])
             }
+            "Ldff1Reg" | "Ldnf1Imm" => {
+                let first = variant == "Ldff1Reg";
+                let msz = f.u("msz")?;
+                let m = format!(
+                    "{}{}{}",
+                    if first { "ldff1" } else { "ldnf1" },
+                    if f.b("signed")? { "s" } else { "" },
+                    ["b", "h", "w", "d"].get(msz as usize)?
+                );
+                let rn = f.u("rn")?;
+                let address = if !first {
+                    mul_vl(rn, f.i("simm4")?)
+                } else {
+                    match f.u("rm")? {
+                        31 => format!("[{}]", xsp(rn)),
+                        rm if msz == 0 => format!("[{}, {}]", xsp(rn), gp(rm, true)),
+                        rm => format!("[{}, {}, lsl #0x{msz:x}]", xsp(rn), gp(rm, true)),
+                    }
+                };
+                one(m, &[format!("{{{}}}", z(f.u("zt")?, f.u("esize")?)), merge(f.u("pg")?, false), address])
+            }
+            "WrFfr" => one("wrffr", &[p(f.u("pn")?, 0)]),
+            "RdFfr" => {
+                let mut operands = vec![p(f.u("pd")?, 0)];
+                // `pg: None` is the unpredicated form.
+                if let Some(rest) = debug.split("pg: Some(").nth(1) {
+                    operands.push(merge(rest.split(')').next()?.parse().ok()?, false));
+                }
+                one(if f.b("set_flags")? { "rdffrs" } else { "rdffr" }, &operands)
+            }
+            "PredCount" => {
+                let (rdn, pm, esize) = (f.u("rdn")?, f.u("pm")?, f.u("esize")?);
+                let (vector, sf) = (f.b("vector")?, f.b("sf")?);
+                let unsigned = match () {
+                    () if debug.contains("saturate: Some(false)") => Some(false),
+                    () if debug.contains("saturate: Some(true)") => Some(true),
+                    () => None,
+                };
+                let m = format!(
+                    "{}{}p",
+                    match unsigned {
+                        Some(false) => "sq",
+                        Some(true) => "uq",
+                        None => "",
+                    },
+                    if f.b("dec")? { "dec" } else { "inc" }
+                );
+                let mut operands = Vec::new();
+                if vector {
+                    operands.push(z(rdn, esize));
+                } else {
+                    // A signed 32-bit saturation writes the X register and names its W source; an unsigned one
+                    // writes the W register.
+                    operands.push(gp(rdn, sf || unsigned != Some(true)));
+                }
+                operands.push(p(pm, esize));
+                if !vector && !sf && unsigned == Some(false) {
+                    operands.push(gp(rdn, false));
+                }
+                one(m, &operands)
+            }
             "Ld1Broadcast" => {
                 let msz = f.u("msz")?;
                 let m = format!(
@@ -1844,7 +1914,11 @@ mod sve {
                 };
                 let m = format!(
                     "{}{}{}",
-                    if load { "ld1" } else { "st1" },
+                    match load {
+                        true if f.b("first_fault")? => "ldff1",
+                        true => "ld1",
+                        false => "st1",
+                    },
                     if load && f.b("signed")? { "s" } else { "" },
                     ["b", "h", "w", "d"].get(msz as usize)?
                 );
@@ -1970,6 +2044,79 @@ mod sve {
                 f.u("zm")?,
                 f.u("esize")?,
             ),
+            "PredFpExtra" => predicated(
+                format!("f{}", f.kind("op")?),
+                f.u("zdn")?,
+                f.u("pg")?,
+                f.u("zm")?,
+                f.u("esize")?,
+            ),
+            "Pfirst" => {
+                let pdn = p(f.u("pdn")?, 0);
+                one("pfirst", &[pdn.clone(), pn(f.u("pg")?), pdn])
+            }
+            "FmlaIndexed" | "FmulIndexed" => {
+                let e = f.u("esize")?;
+                let element = format!("{}[{}]", z(f.u("zm")?, e), f.u("index")?);
+                let (m, zd) = match variant {
+                    "FmulIndexed" => ("fmul", f.u("zd")?),
+                    _ => (if f.b("sub")? { "fmls" } else { "fmla" }, f.u("zda")?),
+                };
+                one(m, &[z(zd, e), z(f.u("zn")?, e), element])
+            }
+            "FpRound" => {
+                let e = f.u("esize")?;
+                let m = match f.kind("mode")?.as_str() {
+                    "nearest" => "frintn",
+                    "up" => "frintp",
+                    "down" => "frintm",
+                    "zero" => "frintz",
+                    "away" => "frinta",
+                    "exact" => "frintx",
+                    "current" => "frinti",
+                    _ => return Some(no_form()),
+                };
+                one(m, &[z(f.u("zd")?, e), merge(f.u("pg")?, true), z(f.u("zn")?, e)])
+            }
+            "FpEstimate" => {
+                let e = f.u("esize")?;
+                let m = if f.b("rsqrt")? { "frsqrte" } else { "frecpe" };
+                one(m, &[z(f.u("zd")?, e), z(f.u("zn")?, e)])
+            }
+            "Adr" => {
+                let e = f.u("esize")?;
+                let shift = f.u("shift")?;
+                let amount = |m: &str| if shift == 0 { m.to_string() } else { format!("{m} {}", uimm(shift.into())) };
+                let mut tail = vec![];
+                match f.text("extend")? {
+                    "Some(true)" => tail.push(amount("sxtw")),
+                    "Some(false)" => tail.push(amount("uxtw")),
+                    "None" if shift != 0 => tail.push(amount("lsl")),
+                    "None" => {}
+                    _ => return Some(no_form()),
+                }
+                let address = [vec![z(f.u("zn")?, e), z(f.u("zm")?, e)], tail].concat().join(", ");
+                one("adr", &[z(f.u("zd")?, e), format!("[{address}]")])
+            }
+            "FpStep" | "Ftsmul" | "Ftssel" => {
+                let e = f.u("esize")?;
+                let m = match variant {
+                    "Ftsmul" => "ftsmul",
+                    "Ftssel" => "ftssel",
+                    _ if f.b("rsqrt")? => "frsqrts",
+                    _ => "frecps",
+                };
+                one(m, &[z(f.u("zd")?, e), z(f.u("zn")?, e), z(f.u("zm")?, e)])
+            }
+            "Ftmad" => {
+                let (zdn, e) = (f.u("zdn")?, f.u("esize")?);
+                let ops = [z(zdn, e), z(zdn, e), z(f.u("zm")?, e), uimm(f.u("imm")?.into())];
+                one("ftmad", &ops)
+            }
+            "Fexpa" => {
+                let e = f.u("esize")?;
+                one("fexpa", &[z(f.u("zd")?, e), z(f.u("zn")?, e)])
+            }
             "PredFpMinMax" => predicated(f.kind("kind")?, f.u("zdn")?, f.u("pg")?, f.u("zm")?, f.u("esize")?),
             // zn is bits 9:5 and zm bits 20:16. MAD writes `Zdn, Pg/M, Zm, Za` with Za in bits 9:5.
             "PredIntMla" => {
@@ -2333,10 +2480,13 @@ mod sve {
                     "FpCmpZero" => "#0.0".into(),
                     _ => z(f.u("zm")?, e),
                 };
-                one(
-                    format!("{stem}{}", f.kind("op")?),
-                    &[p(f.u("pd")?, e), merge(f.u("pg")?, false), z(f.u("zn")?, e), last],
-                )
+                // the absolute compares are `facge` and `facgt`, not `fcm*`
+                let m = match f.kind("op")?.as_str() {
+                    "age" => "facge".to_string(),
+                    "agt" => "facgt".to_string(),
+                    op => format!("{stem}{op}"),
+                };
+                one(m, &[p(f.u("pd")?, e), merge(f.u("pg")?, false), z(f.u("zn")?, e), last])
             }
             "DupImm" => {
                 let e = f.u("esize")?;

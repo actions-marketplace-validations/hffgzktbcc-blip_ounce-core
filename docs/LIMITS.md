@@ -426,9 +426,10 @@ These were last fully checked against the source at `main` (`6085cad`, 17 Dec 20
   A shared futex on a `MAP_SHARED` page belongs to the page, so a wake reaches waiters in every process that maps it
   (`shmfork.elf`); on other memory it reaches only the waking process, `CLONE_VM` children included. A
   `FUTEX_REQUEUE` that would move another process's waiters stops the run as unimplemented.
-- When no guest task can run (every thread of every forked process waits), timed waits expire at once; with none timed
-  the run stops as a deadlock (`budget_exhausted`, status 73, diagnosis `deadlock: ...`). Timeouts that are pending
-  together run out in thread order, not in the order of their deadlines, and each then takes its full time.
+- A timed wait ends only when no guest task can run (every thread of every forked process waits), however long that
+  takes. The soonest then ends first and its time passes: the host sleeps, or the virtual clock moves under
+  `--deterministic`. A `futex` wait that would take the run's real sleeping past one hour ends at once instead. With
+  no timed wait the run stops as a deadlock (`budget_exhausted`, status 73, diagnosis `deadlock: ...`).
 - `nanosleep`/`clock_nanosleep` move the clock without waiting under `--deterministic` and sleep the host otherwise, up
   to one hour of real sleep in total per run; a sleep that would pass that stops the run at once as `budget_exhausted`
   (status 73, diagnosis `real sleep limit: ...`) instead of waiting.
@@ -459,11 +460,9 @@ These were last fully checked against the source at `main` (`6085cad`, 17 Dec 20
   in Linux's order, with its `siginfo`. A process-directed signal goes to the first thread in creation order that waits
   for it or does not block it, and a handled signal that is not waited for ends the wait with `EINTR` (`sigwait.elf`).
 - A `sigtimedwait` timeout ends the wait at the next system call or slice boundary after the guest clock passes it. When
-  no guest task can run, timed `futex`, `pselect6` and `epoll_pwait` waits expire first, then the clock moves to the
-  earliest `sigtimedwait` timeout or `SIGALRM` that ends a wait; so a long `futex` timeout can end before a shorter
-  `sigtimedwait` one, and another process's long timeout can run out before an alarm that would end a `pselect6` or
-  `epoll_pwait` sooner. A `nanosleep` that nothing else can run beside holds both up until it returns. A wait that
-  nothing can end stops the run as a deadlock, where Linux hangs.
+  no guest task can run, it takes its turn with the timed `futex`, `pselect6` and `epoll_pwait` waits and with a
+  `SIGALRM` that ends a wait: the soonest ends first. A `nanosleep` that nothing else can run beside holds all of them up
+  until it returns, even one due sooner. A wait that nothing can end stops the run as a deadlock, where Linux hangs.
 - Under `--deterministic` each process has its own virtual clock, moved by its own sleeps and by the run's retired
   instructions (one nanosecond each). Another process's sleeps do not bring a waiting process's timeout or alarm nearer,
   so it can take a signal that Linux would send only after them. `CLOCK_MONOTONIC` does not count the instructions, so
@@ -576,8 +575,10 @@ These were last fully checked against the source at `main` (`6085cad`, 17 Dec 20
   as for `SIGALRM` (a waiting `pselect6`, `epoll_pwait` or `ppoll` is);
 - tasks switch when one blocks or exits, and also when a guest polls for another process - a `wait4` or `waitid` with
   `WNOHANG` that found nothing to reap, a `waitid(P_PIDFD)` that returned `EAGAIN`, a `kill(pid, 0)` that found another
-  guest process, an `rt_sigtimedwait` or signalfd `read` that returned `EAGAIN`, `sched_yield`, or a completed
-  `nanosleep`/`clock_nanosleep` hands the CPU to the next runnable task - so a poll loop lets its child run. A
+  guest process, an `rt_sigtimedwait` or signalfd `read` that returned `EAGAIN`, a `ppoll`, `pselect6` or
+  `epoll_pwait` that found nothing without waiting, `sched_yield`, or a completed `nanosleep`/`clock_nanosleep` hands the
+  CPU to the next runnable task - so a poll loop lets its child run (the polls and `rt_sigtimedwait` also hand it to the
+  process's next thread). A
   process with `MAP_SHARED` memory also hands it on every 1,000,000 instructions, since it may be waiting on that
   memory alone; one without such memory that spins on plain instructions never does;
 - a `SIGCHLD` disposition of `SIG_IGN`, or `SA_NOCLDWAIT`, makes the kernel reap an exiting child itself, as Linux's
@@ -760,8 +761,10 @@ These were last fully checked against the source at `main` (`6085cad`, 17 Dec 20
 - each timerfd takes one of the 1024 descriptors.
 - Expirations are counted when the timer is next looked at, not by a background clock.
 - A blocking `read` of an armed timer waits for it (a host sleep counted in the one-hour real-sleep total, or the
-  virtual clock moving under `--deterministic`), `ppoll` never waits, and a blocking `read` of a timer that is not armed
-  parks the thread like an empty pipe (a deadlock stop if no other thread can run).
+  virtual clock moving under `--deterministic`). While another thread of the process can run, the host does not sleep:
+  that thread runs and the read is tried again (not under `--deterministic`, where the clock moves at once, so a thread
+  that reads a timer in a loop makes guest time run fast). `ppoll` never waits, and a blocking `read` of a timer that is
+  not armed parks the thread like an empty pipe (a deadlock stop if no other thread can run).
 - The alarm clocks (`CLOCK_REALTIME_ALARM`, `CLOCK_BOOTTIME_ALARM`) fail with `EPERM`, as without `CAP_WAKE_ALARM`;
   `fchmod` of a timerfd is accepted and changes nothing.
 - `preadv` and `pwritev` work on seekable files.
@@ -892,7 +895,20 @@ These were last fully checked against the source at `main` (`6085cad`, 17 Dec 20
 
 ### Partial SVE; not implemented: full SVE, SVE2, SME and MTE.
 
-- Fixed 128-bit VL unpredicated and predicated SVE auto-vectorisation subsets (`P0..P15`, `RDVL`,
+- The vector length is 128 bits on every engine. `run-elf --sve-vl=256` (experimental) runs the instructions below at
+  256 bits, on the interpreter only: `--cpu=tier3`, `tier4` and `native` are refused with it.
+  [`scripts/verify/sve_programs.sh`](../scripts/verify/sve_programs.sh) builds lz4, zstd, zlib's `minigzip`, `xxhsum`, the
+  `sqlite3` shell and Lua with gcc for `-march=armv8.2-a+sve`, and with gcc and clang for `armv9-a` (SVE2), and requires
+  each to exit 0 and print the same bytes under ounce-core at 128 and at 256 bits as natively on an `ubuntu-24.04-arm`
+  runner.
+  [`scripts/verify/sve_string_routines.sh`](../scripts/verify/sve_string_routines.sh) does the same with Arm's test
+  programs for the SVE string functions of ARM-software/optimized-routines (`strlen`, `strcmp`, `memchr` and eight
+  more), which use first-fault loads.
+  [`scripts/verify/sve_math_routines.sh`](../scripts/verify/sve_math_routines.sh) does the same with Arm's SVE maths
+  routines and its `ulp` tool, in all four rounding modes, at the test intervals Arm gives. **No 256-bit chip has run this**: the
+  runner's vectors are 128 bits, and a correct program prints the same at any length. Only the instructions those builds
+  use are covered. `prctl(PR_SVE_SET_VL)` and `PR_SVE_GET_VL` fail with `EINVAL`, and `AT_HWCAP` does not advertise SVE.
+- Unpredicated and predicated SVE auto-vectorisation subsets (`P0..P15`, `RDVL`,
   `CNTB`/`CNTH`/`CNTW`/`CNTD`, `CNTP`, `INCB`/`INCH`/`INCW`/`INCD`, `DECB`/`DECH`/`DECW`/`DECD`, `ADDVL`/`ADDPL`,
   `PTRUE`/`PTRUES`, `PFALSE`, `PTEST`, `BRKA`/`BRKB`/`BRKAS`/`BRKBS`, predicate `AND`/`BIC`/`EOR`/`ORR`/`NAND`/`NOR`/`ORN`
   (`S`), `WHILELT`/`WHILELO`/`WHILELE`/`WHILELS`, `INDEX`, `SEL`, `COMPACT`, vector and predicate
@@ -910,13 +926,15 @@ These were last fully checked against the source at `main` (`6085cad`, 17 Dec 20
 - The forms with an immediate operand also run on all three: `ADD`/`SUB`/`SUBR`/`SQADD`/`UQADD`/`SQSUB`/`UQSUB`,
   `SMAX`/`SMIN`/`UMAX`/`UMIN`/`MUL`, `AND`/`ORR`/`EOR`/`DUPM`, `FMOV` (`FDUP`, and predicated `FCPY`), unpredicated
   `LSL`/`LSR`/`ASR`, `ASRD`, predicated `FADD`/`FSUB`/`FSUBR`/`FMUL`/`FMAXNM`/`FMINNM`/`FMAX`/`FMIN` with their
-  constant, and `FCM{GE,GT,LT,LE,EQ,NE}` with `#0.0`. Wide-element shifts and `FTMAD` are not implemented. These were
+  constant, and `FCM{GE,GT,LT,LE,EQ,NE}` with `#0.0`. Wide-element shifts are not implemented. These were
   checked against `qemu-aarch64` 8.2.2 (`-cpu max,sve128=on`), **not against SVE hardware**: every immediate value of
   every encoding, with mostly fixed register fields and random plus edge-case inputs (`FPCR` `RMode`/`FZ`/`FZ16`/`DN`
   swept for the FP forms), gave the same results, `FPSR` and NZCV on all three, and the decoder accepts exactly the
   words of these encodings that qemu runs. Counts, from a local run that is not committed: 134,688 words
   enumerated against the decoder, and 64,738 defined words (438,720 executions) with identical results. The `sve-kat`
   harness now includes these forms.
+- The floating-point forms that Arm's SVE maths routines use (indexed `FMLA`/`FMLS`/`FMUL`, predicated `FSUBR`/`FDIV`/`FDIVR`/`FABD`/`FSCALE`/`FMULX`, `FRINTN`/`P`/`M`/`Z`/`A`/`X`/`I`, `FRECPE`/`FRSQRTE`, `FRECPS`/`FRSQRTS`, `FTSMUL`/`FTSSEL`/`FTMAD`, `FEXPA`, `FCMUO`, `FACGE`/`FACGT`) and `PFIRST` also run on all three at both
+  vector lengths.
 - The element counts on vectors (`INCH`/`INCW`/`INCD`, `DECH`/`DECW`/`DECD`) and the saturating counts `SQINC`, `UQINC`,
   `SQDEC` and `UQDEC` (`H`/`W`/`D` on a vector; `B`/`H`/`W`/`D` on a general register, `X` and `W` forms) also run on all
   three. From a local run that is not committed: the decoder accepts exactly the 819,200 words that `objdump` names as
@@ -944,12 +962,18 @@ These were last fully checked against the source at `main` (`6085cad`, 17 Dec 20
   `REVB`/`REVH`/`REVW` and `RBIT` also run on all three.
 - The predicated shifts by vector `ASR`, `LSR` and `LSL`, their reversed forms `ASRR`, `LSRR` and `LSLR`, and the forms
   that take 64-bit shift amounts also run on all three.
-- The gather loads and scatter stores (`LD1*` and `ST1*` with vector addresses), except the first-faulting and
-  non-temporal ones, also run on all three. A scatter store that faults writes nothing.
+- First-fault and non-fault loads (`LDFF1*`, contiguous and gather, and `LDNF1*`) and `SETFFR`, `RDFFR`, `RDFFRS`
+  and `WRFFR` run on all three at both vector lengths, and signal frames keep `FFR`. A load stops at the first element it
+  cannot read and clears `FFR` from there; it never stops earlier, and the elements it does not read are zero. A chip may
+  stop earlier and leave other values there, so only a program that goes by `FFR` gets the same answer everywhere.
+- `INCP`, `DECP`, `SQINCP`, `UQINCP`, `SQDECP` and `UQDECP`, and the SVE2 `WHILEGE`, `WHILEGT`, `WHILEHS` and `WHILEHI`,
+  also run on all three.
+- The gather loads and scatter stores (`LD1*` and `ST1*` with vector addresses), except the non-temporal ones, also run on all three. A scatter store that faults writes nothing.
 - The bitwise reductions `ORV`, `EORV` and `ANDV` also run on all three.
 - `LASTA`, `LASTB`, `CLASTA` and `CLASTB` also run on all three.
 - The SVE2 `HISTSEG`, `HISTCNT`, `MATCH` and `NMATCH` also run on all three.
 - `CPY` from a general or SIMD&FP register (`MOV Zd.T, Pg/M, ...`) and predicate `SEL` also run on all three.
+- `ADR` (vector address calculation, all four forms) also runs on all three at both vector lengths.
 - The unpredicated `MUL`, `SMULH`, `UMULH`, `SQADD`, `UQADD`, `SQSUB` and `UQSUB` on vectors, and the SVE2
   two-register `TBL` and `TBX`, also run on all three.
 - The multi-register loads and stores `LD2`, `LD3`, `LD4`, `ST2`, `ST3` and `ST4` (B, H, W, D, immediate and register
@@ -971,7 +995,8 @@ These were last fully checked against the source at `main` (`6085cad`, 17 Dec 20
   with writable data: native mode runs the interpreter there, and an undefined instruction stops the run with a fault
   instead of reaching a guest `SIGILL` handler.
 - Builds targeting up to `armv8.6-a`, including the default, do not emit SVE/SVE2 and run.
-- Builds targeting `armv9-a` (SVE2 is on by default) may hit rejected instructions.
+- Builds targeting `armv9-a` (SVE2 is on by default) may hit rejected instructions; the six programs
+  `scripts/verify/sve_programs.sh` builds that way, with gcc and with clang, run.
 - Feature-gated SVE paths in glibc and the Rust standard library are unused, because the feature is not advertised.
 - Implementation is tracked in [#648](https://github.com/hffgzktbcc-blip/ounce-core/issues/648).
 - The SVE subset is checked against values derived from the Arm specification, not against SVE hardware, with

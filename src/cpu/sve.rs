@@ -1,5 +1,5 @@
-//! SVE auto-vectorisation subset. The vector length is CPU state (`CpuRegisters::vl_bytes`); only 16 bytes (128 bits)
-//! is implemented, so `Z0..Z31` alias `V0..V31` and `P0..P15` have 16 predicate bits.
+//! SVE auto-vectorisation subset. The vector length is CPU state (`CpuRegisters::vl_bytes`): 16 bytes (128 bits) by
+//! default, where `Z0..Z31` alias `V0..V31`, or 32 bytes under `run-elf --sve-vl=256` (see `sve/wide.rs`).
 //!
 //! Implements the PR 1–6 SVE instructions from #648:
 //! - `RDVL`, `CNTB`/`CNTH`/`CNTW`/`CNTD`, `CNTP`, `INCB`/`INCH`/`INCW`/`INCD`, `DECB`/`DECH`/`DECW`/`DECD`, `ADDVL`, `ADDPL`
@@ -12,7 +12,8 @@
 //! - Immediate operand: integer `ADD`/`SUB`/`SUBR` and saturating forms, `SMAX`/`SMIN`/`UMAX`/`UMIN`/`MUL`, `AND`/`ORR`/`EOR`/`DUPM`, `FDUP`/`FCPY`, unpredicated `LSL`/`LSR`/`ASR`, `ASRD`, predicated `FADD`/`FSUB`/`FSUBR`/`FMUL`/`FMAXNM`/`FMINNM`/`FMAX`/`FMIN`, `FCM<cc> #0.0`
 //! - Element counts on vectors (`INC`/`DEC<H|W|D>`) and saturating `SQINC`/`UQINC`/`SQDEC`/`UQDEC` (vector and scalar)
 //! - `ORV`, `EORV`, `ANDV`
-//! - Gather loads and scatter stores (not first-faulting)
+//! - Gather loads and scatter stores, first-faulting loads included
+//! - `SETFFR`, `RDFFR(S)`, `WRFFR`, `LDFF1*`, `LDNF1*`, `INCP`/`DECP` and saturating forms, SVE2 `WHILEGE`/`GT`/`HS`/`HI`
 //! - `LASTA`, `LASTB`, `CLASTA`, `CLASTB`
 //! - SVE2 `HISTSEG`, `HISTCNT`, `MATCH`, `NMATCH`
 //! - `CPY` from a general or SIMD&FP register and predicate `SEL`
@@ -25,6 +26,9 @@
 //! - `UADDV` / `SADDV`, `SMAXV` / `UMAXV` / `SMINV` / `UMINV`, `FADDV` / `FMAXNMV` / `FMINNMV` / `FMAXV` / `FMINV`
 //! - Permutes: vector and predicate `ZIP1`/`ZIP2`/`UZP1`/`UZP2`/`TRN1`/`TRN2`, `EXT` (destructive), one-register `TBL`, `REV` (vector and predicate), and `SUNPKLO`/`SUNPKHI`/`UUNPKLO`/`UUNPKHI`/`PUNPKLO`/`PUNPKHI`
 //! - Predicated (`Pg/M`) conversions `SCVTF`/`UCVTF`/`FCVTZS`/`FCVTZU` (half, single and double, same-size and mixed-size) and `FCVT` between half, single and double (an `FCVTZS` result narrower than its container is sign-extended, as on hardware)
+
+mod maths;
+mod wide;
 
 use crate::mmu::Memory;
 
@@ -100,6 +104,38 @@ pub enum UnaryOp {
     Revh,
     Revw,
     Rbit,
+}
+
+/// Predicated floating-point operation that needs more than one of the shared binary operations.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FpExtraOp {
+    /// `Zm - Zdn`
+    Subr,
+    /// `Zm / Zdn`
+    Divr,
+    /// `|Zdn - Zm|`
+    Abd,
+    /// `Zdn * 2^Zm`, `Zm` being a signed integer.
+    Scale,
+}
+
+/// How `FRINT*` rounds to an integral value.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FpRoundMode {
+    /// `FRINTN`: to nearest, ties to even.
+    Nearest,
+    /// `FRINTP`
+    Up,
+    /// `FRINTM`
+    Down,
+    /// `FRINTZ`
+    Zero,
+    /// `FRINTA`: to nearest, ties away from zero.
+    Away,
+    /// `FRINTX`: by `FPCR.RMode`, raising Inexact when the value changes.
+    Exact,
+    /// `FRINTI`: by `FPCR.RMode`.
+    Current,
 }
 
 /// Unpredicated integer operation on two vectors, beyond `ADD` and `SUB`.
@@ -227,6 +263,12 @@ pub enum FpCmpOp {
     Ne,
     Ge,
     Gt,
+    /// `FCMUO`: either value is a NaN.
+    Uo,
+    /// `FACGE`: greater than or equal in absolute value.
+    Age,
+    /// `FACGT`: greater in absolute value.
+    Agt,
 }
 
 /// Unpredicated interleave/de-interleave/transpose permute kind (`ZIP`, `UZP`, `TRN`).
@@ -295,6 +337,88 @@ pub enum FpZeroCmpOp {
 /// Decoded SVE instruction in the PR 1 + PR 2 + PR 3 auto-vectorisation subset.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SveOp {
+    /// `PFIRST`: makes the first active element of `Pdn` true.
+    Pfirst {
+        pg: u8,
+        pdn: u8,
+    },
+    FmlaIndexed {
+        zda: u8,
+        zn: u8,
+        zm: u8,
+        index: u8,
+        esize: u8,
+        sub: bool,
+    },
+    FmulIndexed {
+        zd: u8,
+        zn: u8,
+        zm: u8,
+        index: u8,
+        esize: u8,
+    },
+    PredFpExtra {
+        zdn: u8,
+        pg: u8,
+        zm: u8,
+        esize: u8,
+        op: FpExtraOp,
+    },
+    FpRound {
+        zd: u8,
+        pg: u8,
+        zn: u8,
+        esize: u8,
+        mode: FpRoundMode,
+    },
+    /// `FRECPE` and `FRSQRTE`.
+    FpEstimate {
+        zd: u8,
+        zn: u8,
+        esize: u8,
+        rsqrt: bool,
+    },
+    /// `FRECPS` and `FRSQRTS`.
+    FpStep {
+        zd: u8,
+        zn: u8,
+        zm: u8,
+        esize: u8,
+        rsqrt: bool,
+    },
+    /// `ADR Zd, [Zn, Zm{, mod #shift}]`: `Zn` plus `Zm` shifted left. `extend` takes only the low 32 bits of each
+    /// `Zm` lane, sign-extended (`Some(true)`) or zero-extended.
+    Adr {
+        zd: u8,
+        zn: u8,
+        zm: u8,
+        esize: u8,
+        shift: u8,
+        extend: Option<bool>,
+    },
+    Ftsmul {
+        zd: u8,
+        zn: u8,
+        zm: u8,
+        esize: u8,
+    },
+    Ftssel {
+        zd: u8,
+        zn: u8,
+        zm: u8,
+        esize: u8,
+    },
+    Ftmad {
+        zdn: u8,
+        zm: u8,
+        esize: u8,
+        imm: u8,
+    },
+    Fexpa {
+        zd: u8,
+        zn: u8,
+        esize: u8,
+    },
     Rdvl {
         rd: u8,
         imm6: i8,
@@ -325,6 +449,53 @@ pub enum SveOp {
         sf: bool,
         unsigned: bool,
         eq: bool,
+        /// SVE2 `WHILEGE`/`GT`/`HS`/`HI`: counts down and fills from the top lane; `eq` then means strictly greater.
+        down: bool,
+    },
+    /// `SETFFR`.
+    SetFfr,
+    /// `WRFFR <Pn>.B`.
+    WrFfr {
+        pn: u8,
+    },
+    /// `RDFFR`/`RDFFRS`, with `Pg/Z` when `pg` is given.
+    RdFfr {
+        pd: u8,
+        pg: Option<u8>,
+        set_flags: bool,
+    },
+    /// `LDFF1*` (scalar plus scalar).
+    Ldff1Reg {
+        zt: u8,
+        pg: u8,
+        rn: u8,
+        rm: u8,
+        esize: u8,
+        msz: u8,
+        signed: bool,
+    },
+    /// `LDNF1*` (scalar plus immediate).
+    Ldnf1Imm {
+        zt: u8,
+        pg: u8,
+        rn: u8,
+        simm4: i8,
+        esize: u8,
+        msz: u8,
+        signed: bool,
+    },
+    /// `INCP`/`DECP` and `SQINCP`/`UQINCP`/`SQDECP`/`UQDECP`: the number of active elements of `Pm`, added to or
+    /// subtracted from a general register or every element of `Zdn`.
+    PredCount {
+        rdn: u8,
+        pm: u8,
+        esize: u8,
+        vector: bool,
+        dec: bool,
+        /// `None` wraps (`INCP`/`DECP`), `Some(unsigned)` saturates.
+        saturate: Option<bool>,
+        /// For a saturating general-register form: on `Xdn`, otherwise on `Wdn`.
+        sf: bool,
     },
     /// SVE2 `WHILEWR`/`WHILERW`: a predicate of the leading elements that one vector step may take without the accesses
     /// through the two pointers overlapping.
@@ -914,7 +1085,7 @@ pub enum SveOp {
         esize: u8,
         negate: bool,
     },
-    /// `LD1*` gather: each active lane loads from its own address (zeroing). No first-faulting forms.
+    /// `LD1*` and `LDFF1*` gather: each active lane loads from its own address (zeroing).
     Gather {
         zt: u8,
         pg: u8,
@@ -922,6 +1093,7 @@ pub enum SveOp {
         esize: u8,
         msz: u8,
         signed: bool,
+        first_fault: bool,
     },
     /// `ST1*` scatter: each active lane stores to its own address. Nothing is written if any of them faults.
     Scatter {
@@ -1344,7 +1516,8 @@ fn gather_scatter(raw: u32) -> Option<SveOp> {
     };
     match raw >> 25 {
         // Loads of S lanes (0x84, 0x85) and D lanes (0xC4, 0xC5).
-        top @ (0x42 | 0x62) if (raw >> 13) & 1 == 0 => {
+        // Bit 13 selects the first-faulting form.
+        top @ (0x42 | 0x62) => {
             let esize = if top == 0x42 { 2 } else { 3 };
             let signed = (raw >> 14) & 1 == 0;
             if msz > esize || (signed && msz == esize) {
@@ -1364,6 +1537,7 @@ fn gather_scatter(raw: u32) -> Option<SveOp> {
                 esize,
                 msz,
                 signed,
+                first_fault: (raw >> 13) & 1 != 0,
             })
         }
         // Stores (0xE4, 0xE5): bits 15:13 are 1x0 for 32-bit offsets and 101 for 64-bit offsets or vector bases.
@@ -1580,6 +1754,9 @@ fn decode_immediate(raw: u32) -> Option<SveOp> {
 
 /// Decode a 32-bit instruction word into an [`SveOp`] if it belongs to the implemented subset.
 pub fn decode(raw: u32) -> Option<SveOp> {
+    if let Some(op) = maths::decode(raw) {
+        return Some(op);
+    }
     if (raw & 0xFFFF_F800) == 0x04BF_5000 {
         let imm6 = sign_extend((raw >> 5) & 0x3F, 6) as i8;
         return Some(SveOp::Rdvl {
@@ -1611,6 +1788,49 @@ pub fn decode(raw: u32) -> Option<SveOp> {
             set_flags: ((raw >> 16) & 1) != 0,
         });
     }
+    if raw == 0x252C_9000 {
+        return Some(SveOp::SetFfr);
+    }
+    if (raw & 0xFFFF_FE1F) == 0x2528_9000 {
+        return Some(SveOp::WrFfr {
+            pn: ((raw >> 5) & 15) as u8,
+        });
+    }
+    if (raw & 0xFFFF_FFF0) == 0x2519_F000 {
+        return Some(SveOp::RdFfr {
+            pd: (raw & 15) as u8,
+            pg: None,
+            set_flags: false,
+        });
+    }
+    if (raw & 0xFFBF_FE10) == 0x2518_F000 {
+        return Some(SveOp::RdFfr {
+            pd: (raw & 15) as u8,
+            pg: Some(((raw >> 5) & 15) as u8),
+            set_flags: (raw >> 22) & 1 != 0,
+        });
+    }
+    // `INCP`/`DECP` (bit 18 set, direction in bit 16) and the saturating forms (direction bit 17, unsigned bit 16),
+    // on a vector (bit 11 clear; not `.B`) or a general register.
+    if (raw & 0xFF38_F200) == 0x2528_8000 {
+        let esize = ((raw >> 22) & 3) as u8;
+        let wraps = (raw >> 18) & 1 != 0;
+        let vector = (raw >> 11) & 1 == 0;
+        let sf = (raw >> 10) & 1 != 0;
+        let (d, u) = ((raw >> 17) & 1 != 0, (raw >> 16) & 1 != 0);
+        if (wraps && d) || (vector && (esize == 0 || sf)) || (wraps && !vector && sf) {
+            return None;
+        }
+        return Some(SveOp::PredCount {
+            rdn: (raw & 31) as u8,
+            pm: ((raw >> 5) & 15) as u8,
+            esize,
+            vector,
+            dec: if wraps { u } else { d },
+            saturate: (!wraps).then_some(u),
+            sf: wraps || sf,
+        });
+    }
     // SVE2 `WHILEWR` (bit 4 clear) and `WHILERW`.
     if (raw & 0xFF20_FC00) == 0x2520_3000 {
         return Some(SveOp::WhileHazard {
@@ -1621,7 +1841,7 @@ pub fn decode(raw: u32) -> Option<SveOp> {
             read_after_write: (raw >> 4) & 1 != 0,
         });
     }
-    if (raw & 0xFF20_E400) == 0x2520_0400 {
+    if (raw & 0xFF20_E000) == 0x2520_0000 {
         return Some(SveOp::While {
             pd: (raw & 15) as u8,
             rn: ((raw >> 5) & 31) as u8,
@@ -1630,6 +1850,7 @@ pub fn decode(raw: u32) -> Option<SveOp> {
             sf: ((raw >> 12) & 1) != 0,
             unsigned: ((raw >> 11) & 1) != 0,
             eq: ((raw >> 4) & 1) != 0,
+            down: ((raw >> 10) & 1) == 0,
         });
     }
     if (raw & 0xFF20_FC00) == 0x0520_2000 {
@@ -1664,6 +1885,35 @@ pub fn decode(raw: u32) -> Option<SveOp> {
             SveOp::LdrZ { zt, rn, simm9 }
         } else {
             SveOp::StrZ { zt, rn, simm9 }
+        });
+    }
+    // `LDFF1` (scalar plus scalar, `Rm` may be `XZR`) and `LDNF1` (scalar plus immediate).
+    let first_fault = (raw & 0xFE00_E000) == 0xA400_6000;
+    if first_fault || (raw & 0xFE10_E000) == 0xA410_A000 {
+        let (msz, esize, signed) = ld1_dtype((raw >> 21) & 0xF);
+        let (zt, pg, rn) = ((raw & 31) as u8, ((raw >> 10) & 7) as u8, ((raw >> 5) & 31) as u8);
+        return Some(if first_fault {
+            let rm = ((raw >> 16) & 31) as u8;
+            SveOp::Ldff1Reg {
+                zt,
+                pg,
+                rn,
+                rm,
+                esize,
+                msz,
+                signed,
+            }
+        } else {
+            let simm4 = sign_extend((raw >> 16) & 0xF, 4) as i8;
+            SveOp::Ldnf1Imm {
+                zt,
+                pg,
+                rn,
+                simm4,
+                esize,
+                msz,
+                signed,
+            }
         });
     }
     // Contiguous LD1/ST1: scalar+scalar (`..._4000`) and scalar+immediate (`LD1` `..._A000`, `ST1` `..._E000`).
@@ -1998,6 +2248,21 @@ pub fn decode(raw: u32) -> Option<SveOp> {
             dec: (raw >> 11) & 1 != 0,
             unsigned: (raw >> 10) & 1 != 0,
             sf: (raw >> 20) & 1 != 0,
+        });
+    }
+    if (raw & 0xFF20_F000) == 0x0420_A000 {
+        let opc = (raw >> 22) & 3;
+        return Some(SveOp::Adr {
+            zd: (raw & 31) as u8,
+            zn: ((raw >> 5) & 31) as u8,
+            zm: ((raw >> 16) & 31) as u8,
+            esize: if opc == 2 { 2 } else { 3 },
+            shift: ((raw >> 10) & 3) as u8,
+            extend: match opc {
+                0 => Some(true),
+                1 => Some(false),
+                _ => None,
+            },
         });
     }
     if (raw & 0xFF20_F000) == 0x0420_4000 {
@@ -2582,15 +2847,20 @@ pub fn decode(raw: u32) -> Option<SveOp> {
             op,
         });
     }
-    if (raw & 0xFF20_C000) == 0x6500_4000 {
+    if (raw & 0xFF20_4000) == 0x6500_4000 {
         let esize = ((raw >> 22) & 3) as u8;
-        if (1..=3).contains(&esize) {
-            let op = match (((raw >> 13) & 1) << 1) | ((raw >> 4) & 1) {
-                0 => FpCmpOp::Ge,
-                1 => FpCmpOp::Gt,
-                2 => FpCmpOp::Eq,
-                _ => FpCmpOp::Ne,
-            };
+        // bit 15 picks the second group: unordered and the two absolute compares
+        let op = match (((raw >> 15) & 1) << 2) | (((raw >> 13) & 1) << 1) | ((raw >> 4) & 1) {
+            0 => Some(FpCmpOp::Ge),
+            1 => Some(FpCmpOp::Gt),
+            2 => Some(FpCmpOp::Eq),
+            3 => Some(FpCmpOp::Ne),
+            4 => Some(FpCmpOp::Uo),
+            5 => Some(FpCmpOp::Age),
+            7 => Some(FpCmpOp::Agt),
+            _ => None,
+        };
+        if let Some(op) = op.filter(|_| (1..=3).contains(&esize)) {
             return Some(SveOp::FpCmp {
                 pd: (raw & 15) as u8,
                 pg: ((raw >> 10) & 7) as u8,
@@ -3043,8 +3313,8 @@ fn join_chunks(chunks: &[u64; 16], elem_bits: u32) -> u128 {
 }
 
 /// Arm `ZIP`/`UZP`/`TRN` element permutation over `lanes` chunks (`lanes` is even).
-fn permute_chunks(kind: PermKind, n: &[u64; 16], m: &[u64; 16], lanes: usize) -> [u64; 16] {
-    let mut out = [0u64; 16];
+fn permute_chunks<const N: usize>(kind: PermKind, n: &[u64; N], m: &[u64; N], lanes: usize) -> [u64; N] {
+    let mut out = [0u64; N];
     let half = lanes / 2;
     match kind {
         PermKind::Zip1 | PermKind::Zip2 => {
@@ -3073,7 +3343,7 @@ fn permute_chunks(kind: PermKind, n: &[u64; 16], m: &[u64; 16], lanes: usize) ->
     out
 }
 
-/// Arm `DecodePredCount` for a 128-bit vector length (`elements` in `{16, 8, 4, 2}`).
+/// Arm `DecodePredCount`: how many of `elements` the pattern selects.
 pub fn decode_pred_count(pattern: u8, elements: u64) -> u64 {
     match pattern {
         0 => 1u64 << (63 - elements.leading_zeros()), // POW2
@@ -3088,7 +3358,11 @@ pub fn decode_pred_count(pattern: u8, elements: u64) -> u64 {
                 0
             }
         }
-        10..=13 => 0, // VL32..VL256 exceed 128-bit VL
+        10..=13 => {
+            // VL32, VL64, VL128, VL256
+            let k = 32u64 << (pattern - 10);
+            if elements >= k { k } else { 0 }
+        }
         29 => elements - (elements % 4),
         30 => elements - (elements % 3),
         31 => elements,
@@ -3096,14 +3370,24 @@ pub fn decode_pred_count(pattern: u8, elements: u64) -> u64 {
     }
 }
 
-fn lane_active(pred: u16, lane: u32, esize: u8) -> bool {
-    ((pred >> (lane << esize)) & 1) != 0
+fn lane_active(pred: impl Into<u32>, lane: u32, esize: u8) -> bool {
+    ((pred.into() >> (lane << esize)) & 1) != 0
 }
 
-fn pred_from_count(count: u64, esize: u8) -> u16 {
-    let mut pred = 0u16;
+/// Lane `i`, `bits` wide, of a whole `Z` register.
+fn z_lane(z: [u128; 2], i: u32, bits: u32) -> u64 {
+    (z[(i * bits / 128) as usize] >> (i * bits % 128)) as u64 & lane_mask(bits)
+}
+
+/// Sets lane `i` of a `Z` value that was built from zero.
+fn put_lane(z: &mut [u128; 2], i: u32, bits: u32, value: u64) {
+    z[(i * bits / 128) as usize] |= u128::from(value & lane_mask(bits)) << (i * bits % 128);
+}
+
+fn pred_from_count(count: u64, esize: u8) -> u32 {
+    let mut pred = 0u32;
     for lane in 0..count {
-        pred |= 1u16 << (lane << esize);
+        pred |= 1u32 << (lane << esize);
     }
     pred
 }
@@ -3111,7 +3395,8 @@ fn pred_from_count(count: u64, esize: u8) -> u16 {
 /// Arm `PredTest(mask, result, esize)`: N = the first element active in `mask` is set in `res`, Z = no element active
 /// in `mask` is set in `res`, C = the last element active in `mask` is not set in `res`, V = 0. Only the lowest bit
 /// of each `esize` element counts, so garbage in the other predicate bits is ignored.
-fn pred_test(cpu: &mut Cpu, mask: u16, res: u16, esize: u8) {
+fn pred_test(cpu: &mut Cpu, mask: impl Into<u32>, res: impl Into<u32>, esize: u8) {
+    let (mask, res): (u32, u32) = (mask.into(), res.into());
     let (mut n, mut z, mut last, mut seen_first) = (false, true, false, false);
     for lane in 0..(cpu.regs.vl_bytes() >> esize) as u32 {
         if lane_active(mask, lane, esize) {
@@ -3131,7 +3416,7 @@ fn pred_test(cpu: &mut Cpu, mask: u16, res: u16, esize: u8) {
 }
 
 /// `PredTest` with every element active in the mask (instructions that have no governing predicate).
-fn pred_test_all_mask(cpu: &mut Cpu, res: u16, esize: u8) {
+fn pred_test_all_mask(cpu: &mut Cpu, res: u32, esize: u8) {
     let elements = (cpu.regs.vl_bytes() >> esize) as u32;
     let mut n = false;
     let mut z = true;
@@ -3233,32 +3518,66 @@ fn exec_ld1(
     base: u64,
     (esize, msz, signed): (u8, u8, bool),
 ) -> Result<(), CpuError> {
-    let pred = cpu.regs.p[pg as usize];
+    let pred = cpu.regs.read_p(pg);
     let bytes = 1u64 << msz;
     let bits = 8u32 << esize;
     let lanes = (cpu.regs.vl_bytes() >> esize) as u32;
-    let mut out = 0u128;
+    let mut out = [0u128; 2];
     for i in 0..lanes {
         if lane_active(pred, i, esize) {
             let val = load_element(mem, base.wrapping_add(u64::from(i) * bytes), msz, signed)?;
-            out |= u128::from(val & lane_mask(bits)) << (i * bits);
+            put_lane(&mut out, i, bits, val);
         }
     }
-    cpu.regs.write_q(zt, out);
+    cpu.regs.write_z(zt, out);
     Ok(())
 }
 
+/// The loads of `LDFF1` and `LDNF1`. The first active lane of a first-fault load faults as any load does
+/// (`may_fault`). Any other lane that cannot be read ends the load: FFR is cleared from that lane up, and the lanes not
+/// read are zero.
+fn load_until_fault(
+    cpu: &mut Cpu,
+    mem: &mut Memory,
+    (zt, pg): (u8, u8),
+    (esize, msz, signed): (u8, u8, bool),
+    mut may_fault: bool,
+    address: impl Fn(&Cpu, u32) -> u64,
+) -> Result<(), CpuError> {
+    let pred = cpu.regs.read_p(pg);
+    let bits = 8u32 << esize;
+    let lanes = (cpu.regs.vl_bytes() >> esize) as u32;
+    let mut out = [0u128; 2];
+    for i in (0..lanes).filter(|&i| lane_active(pred, i, esize)) {
+        match load_element(mem, address(cpu, i), msz, signed) {
+            Ok(val) => put_lane(&mut out, i, bits, val),
+            Err(e) if may_fault => return Err(e),
+            Err(_) => {
+                cpu.regs.set_ffr(cpu.regs.ffr() & ((1u32 << (i << esize)) - 1));
+                break;
+            }
+        }
+        may_fault = false;
+    }
+    cpu.regs.write_z(zt, out);
+    Ok(())
+}
+
+/// The bits of a predicate at this vector length.
+fn all_predicate_bits(cpu: &Cpu) -> u32 {
+    u32::MAX >> (32 - cpu.regs.vl_bytes())
+}
+
 fn exec_st1(cpu: &Cpu, mem: &mut Memory, zt: u8, pg: u8, base: u64, (esize, msz): (u8, u8)) -> Result<(), CpuError> {
-    let pred = cpu.regs.p[pg as usize];
+    let pred = cpu.regs.read_p(pg);
     let bytes = 1u64 << msz;
     let bits = 8u32 << esize;
-    let mask = lane_mask(bits);
     let lanes = (cpu.regs.vl_bytes() >> esize) as u32;
-    let src = cpu.regs.read_q(zt);
+    let src = cpu.regs.read_z(zt);
     for i in 0..lanes {
         if lane_active(pred, i, esize) {
             let addr = base.wrapping_add(u64::from(i) * bytes);
-            let val = ((src >> (i * bits)) as u64) & mask;
+            let val = z_lane(src, i, bits);
             match msz {
                 0 => mem.write_u8(addr, val as u8)?,
                 1 => mem.write_u16(addr, val as u16)?,
@@ -3285,18 +3604,18 @@ fn exec_ld_struct(
     (zt, pg, base): (u8, u8, u64),
     (msz, nregs): (u8, u8),
 ) -> Result<(), CpuError> {
-    let pred = cpu.regs.p[pg as usize];
+    let pred = cpu.regs.read_p(pg);
     let count = u64::from(nregs);
-    let mut out = [0u128; 4];
+    let mut out = [[0u128; 2]; 4];
     for e in (0..(cpu.regs.vl_bytes() >> msz) as u32).filter(|&e| lane_active(pred, e, msz)) {
         for (r, reg) in (0..count).zip(out.iter_mut()) {
             let addr = base.wrapping_add((u64::from(e) * count + r) << msz);
-            *reg |= u128::from(load_element(mem, addr, msz, false)?) << (e * (8u32 << msz));
+            put_lane(reg, e, 8u32 << msz, load_element(mem, addr, msz, false)?);
         }
     }
     // Registers change only when every element was read.
     for (r, value) in (0..nregs).zip(out) {
-        cpu.regs.write_q((zt + r) % 32, value);
+        cpu.regs.write_z((zt + r) % 32, value);
     }
     Ok(())
 }
@@ -3307,7 +3626,7 @@ fn exec_st_struct(
     (zt, pg, base): (u8, u8, u64),
     (msz, nregs): (u8, u8),
 ) -> Result<(), CpuError> {
-    let pred = cpu.regs.p[pg as usize];
+    let pred = cpu.regs.read_p(pg);
     let count = u64::from(nregs);
     let lanes = (cpu.regs.vl_bytes() >> msz) as u32;
     let active = |&e: &u32| lane_active(pred, e, msz);
@@ -3322,7 +3641,7 @@ fn exec_st_struct(
     for e in (0..lanes).filter(active) {
         for r in 0..nregs {
             let addr = base.wrapping_add((u64::from(e) * count + u64::from(r)) << msz);
-            let value = (cpu.regs.read_q((zt + r) % 32) >> (e * (8u32 << msz))) as u64;
+            let value = z_lane(cpu.regs.read_z((zt + r) % 32), e, 8u32 << msz);
             match msz {
                 0 => mem.write_u8(addr, value as u8)?,
                 1 => mem.write_u16(addr, value as u16)?,
@@ -3337,7 +3656,7 @@ fn exec_st_struct(
 /// The address one lane of a gather or scatter uses.
 fn lane_address(cpu: &Cpu, address: VectorAddress, lane: u32, esize: u8, msz: u8) -> u64 {
     let bits = 8u32 << esize;
-    let of = |z: u8| (cpu.regs.read_q(z) >> (lane * bits)) as u64 & lane_mask(bits);
+    let of = |z: u8| z_lane(cpu.regs.read_z(z), lane, bits);
     match address {
         VectorAddress::Offsets { rn, zm, extend, scaled } => {
             let offset = match extend {
@@ -3354,8 +3673,28 @@ fn lane_address(cpu: &Cpu, address: VectorAddress, lane: u32, esize: u8, msz: u8
 
 /// Execute a decoded [`SveOp`] on `cpu` and `mem`.
 pub fn exec(cpu: &mut Cpu, mem: &mut Memory, op: SveOp) -> Result<(), CpuError> {
+    if cpu.regs.vl_bytes() > 16 {
+        return wide::exec(cpu, mem, op);
+    }
+    exec_vl(cpu, mem, op)
+}
+
+/// The instructions as written for a 128-bit vector. Counts, predicate generators, loads and stores use the whole
+/// vector length, so `wide` runs them from here too.
+fn exec_vl(cpu: &mut Cpu, mem: &mut Memory, op: SveOp) -> Result<(), CpuError> {
     let vl = cpu.regs.vl_bytes();
     match op {
+        SveOp::Pfirst { .. }
+        | SveOp::FmlaIndexed { .. }
+        | SveOp::FmulIndexed { .. }
+        | SveOp::PredFpExtra { .. }
+        | SveOp::FpRound { .. }
+        | SveOp::FpEstimate { .. }
+        | SveOp::FpStep { .. }
+        | SveOp::Ftsmul { .. }
+        | SveOp::Ftssel { .. }
+        | SveOp::Ftmad { .. }
+        | SveOp::Fexpa { .. } => maths::exec(cpu, op),
         SveOp::Rdvl { rd, imm6 } => {
             if rd != 31 {
                 cpu.regs.write_x(rd, (i64::from(imm6) * vl as i64) as u64);
@@ -3386,7 +3725,7 @@ pub fn exec(cpu: &mut Cpu, mem: &mut Memory, op: SveOp) -> Result<(), CpuError> 
         } => {
             let count = decode_pred_count(pattern, vl >> esize);
             let pred = pred_from_count(count, esize);
-            cpu.regs.p[pd as usize] = pred;
+            cpu.regs.write_p(pd, pred);
             if set_flags {
                 // The host sets C = 0 whenever any element is set (N = 1, Z = 0): the result is its own mask.
                 pred_test(cpu, pred, pred, esize);
@@ -3400,6 +3739,7 @@ pub fn exec(cpu: &mut Cpu, mem: &mut Memory, op: SveOp) -> Result<(), CpuError> 
             sf,
             unsigned,
             eq,
+            down,
         } => {
             let elements = vl >> esize;
             // Operands are `rsize` bits wide and the running operand wraps at that width (`operand1 + 1` in the Arm
@@ -3409,20 +3749,29 @@ pub fn exec(cpu: &mut Cpu, mem: &mut Memory, op: SveOp) -> Result<(), CpuError> 
             let lim = cpu.regs.read_x(rm) & rmask;
             let mut count = 0u64;
             for _ in 0..elements {
-                let holds = if unsigned {
-                    if eq { cur <= lim } else { cur < lim }
+                let order = if unsigned {
+                    cur.cmp(&lim)
                 } else {
-                    let (a, b) = (sign_extend_u64(cur, rbits), sign_extend_u64(lim, rbits));
-                    if eq { a <= b } else { a < b }
+                    sign_extend_u64(cur, rbits).cmp(&sign_extend_u64(lim, rbits))
+                };
+                let holds = match (down, eq) {
+                    (false, false) => order.is_lt(),
+                    (false, true) => order.is_le(),
+                    (true, false) => order.is_ge(),
+                    (true, true) => order.is_gt(),
                 };
                 if !holds {
                     break;
                 }
                 count += 1;
-                cur = cur.wrapping_add(1) & rmask;
+                cur = cur.wrapping_add(if down { u64::MAX } else { 1 }) & rmask;
             }
-            let pred = pred_from_count(count, esize);
-            cpu.regs.p[pd as usize] = pred;
+            let mut pred = pred_from_count(count, esize);
+            if down {
+                // The same number of lanes, at the top.
+                pred = pred.checked_shl(((elements - count) << esize) as u32).unwrap_or(0);
+            }
+            cpu.regs.write_p(pd, pred);
             pred_test_all_mask(cpu, pred, esize);
         }
         SveOp::WhileHazard {
@@ -3444,7 +3793,7 @@ pub fn exec(cpu: &mut Cpu, mem: &mut Memory, op: SveOp) -> Result<(), CpuError> 
             let all = if read_after_write { diff == 0 } else { diff <= 0 };
             let count = if all { elements } else { diff.min(elements) };
             let pred = pred_from_count(count as u64, esize);
-            cpu.regs.p[pd as usize] = pred;
+            cpu.regs.write_p(pd, pred);
             pred_test_all_mask(cpu, pred, esize);
         }
         SveOp::DupElem { zd, zn, esize, index } => {
@@ -3467,18 +3816,102 @@ pub fn exec(cpu: &mut Cpu, mem: &mut Memory, op: SveOp) -> Result<(), CpuError> 
                 .regs
                 .read_x_or_sp(rn)
                 .wrapping_add((i64::from(simm9) * vl as i64) as u64);
-            let lo = u128::from(mem.read_u64(addr)?);
-            let hi = u128::from(mem.read_u64(addr.wrapping_add(8))?);
-            cpu.regs.write_q(zt, lo | (hi << 64));
+            let mut out = [0u128; 2];
+            for (i, half) in out.iter_mut().enumerate().take((vl / 16) as usize) {
+                let at = addr.wrapping_add(16 * i as u64);
+                let lo = u128::from(mem.read_u64(at)?);
+                let hi = u128::from(mem.read_u64(at.wrapping_add(8))?);
+                *half = lo | (hi << 64);
+            }
+            cpu.regs.write_z(zt, out);
         }
         SveOp::StrZ { zt, rn, simm9 } => {
             let addr = cpu
                 .regs
                 .read_x_or_sp(rn)
                 .wrapping_add((i64::from(simm9) * vl as i64) as u64);
-            let q = cpu.regs.read_q(zt);
-            mem.write_u64(addr, q as u64)?;
-            mem.write_u64(addr.wrapping_add(8), (q >> 64) as u64)?;
+            let z = cpu.regs.read_z(zt);
+            for (i, half) in z.iter().enumerate().take((vl / 16) as usize) {
+                let at = addr.wrapping_add(16 * i as u64);
+                mem.write_u64(at, *half as u64)?;
+                mem.write_u64(at.wrapping_add(8), (*half >> 64) as u64)?;
+            }
+        }
+        SveOp::SetFfr => cpu.regs.set_ffr(all_predicate_bits(cpu)),
+        SveOp::WrFfr { pn } => cpu.regs.set_ffr(cpu.regs.read_p(pn) & all_predicate_bits(cpu)),
+        SveOp::RdFfr { pd, pg, set_flags } => {
+            let mask = pg.map_or(all_predicate_bits(cpu), |pg| cpu.regs.read_p(pg));
+            let res = cpu.regs.ffr() & mask;
+            cpu.regs.write_p(pd, res);
+            if set_flags {
+                pred_test(cpu, mask, res, 0);
+            }
+        }
+        SveOp::Ldff1Reg {
+            zt,
+            pg,
+            rn,
+            rm,
+            esize,
+            msz,
+            signed,
+        } => {
+            let base = cpu.regs.read_x_or_sp(rn).wrapping_add(cpu.regs.read_x(rm) << msz);
+            load_until_fault(cpu, mem, (zt, pg), (esize, msz, signed), true, |_, i| {
+                base.wrapping_add(u64::from(i) << msz)
+            })?;
+        }
+        SveOp::Ldnf1Imm {
+            zt,
+            pg,
+            rn,
+            simm4,
+            esize,
+            msz,
+            signed,
+        } => {
+            let base = cpu
+                .regs
+                .read_x_or_sp(rn)
+                .wrapping_add(imm_vl_offset(vl, simm4, esize, msz));
+            load_until_fault(cpu, mem, (zt, pg), (esize, msz, signed), false, |_, i| {
+                base.wrapping_add(u64::from(i) << msz)
+            })?;
+        }
+        SveOp::PredCount {
+            rdn,
+            pm,
+            esize,
+            vector,
+            dec,
+            saturate,
+            sf,
+        } => {
+            let pred = cpu.regs.read_p(pm);
+            let count = (0..(vl >> esize) as u32)
+                .filter(|&i| lane_active(pred, i, esize))
+                .count() as i128;
+            let delta = if dec { -count } else { count };
+            let apply = |value: u64, bits: u32| match saturate {
+                Some(unsigned) => sat_add(value, delta, bits, unsigned),
+                None => value.wrapping_add(delta as u64) & lane_mask(bits),
+            };
+            if vector {
+                let bits = 8u32 << esize;
+                let src = cpu.regs.read_z(rdn);
+                let mut out = [0u128; 2];
+                for i in 0..(vl >> esize) as u32 {
+                    put_lane(&mut out, i, bits, apply(z_lane(src, i, bits), bits));
+                }
+                cpu.regs.write_z(rdn, out);
+            } else {
+                let bits = if sf { 64 } else { 32 };
+                let mut r = apply(cpu.regs.read_x(rdn), bits);
+                if !sf && saturate == Some(false) {
+                    r = sign_extend_u64(r, 32) as u64;
+                }
+                cpu.regs.write_x(rdn, r);
+            }
         }
         SveOp::Ld1Reg {
             zt,
@@ -3531,6 +3964,29 @@ pub fn exec(cpu: &mut Cpu, mem: &mut Memory, op: SveOp) -> Result<(), CpuError> 
                 .read_x_or_sp(rn)
                 .wrapping_add(imm_vl_offset(vl, simm4, esize, msz));
             exec_st1(cpu, mem, zt, pg, base, (esize, msz))?;
+        }
+        SveOp::Adr {
+            zd,
+            zn,
+            zm,
+            esize,
+            shift,
+            extend,
+        } => {
+            let bits = 8u32 << esize;
+            let mask = lane_mask(bits);
+            let (base, offsets) = (cpu.regs.read_q(zn), cpu.regs.read_q(zm));
+            let mut out = 0u128;
+            for at in (0..128).step_by(bits as usize) {
+                let lane = (offsets >> at) as u64 & mask;
+                let offset = match extend {
+                    Some(true) => sign_extend_u64(lane, 32) as u64,
+                    Some(false) => lane & 0xFFFF_FFFF,
+                    None => lane,
+                };
+                out |= u128::from(((base >> at) as u64).wrapping_add(offset << shift) & mask) << at;
+            }
+            cpu.regs.write_q(zd, out);
         }
         SveOp::Add { zd, zn, zm, esize } => {
             let r = lane_int_op(cpu.regs.read_q(zn), cpu.regs.read_q(zm), esize, false);
@@ -4781,17 +5237,20 @@ pub fn exec(cpu: &mut Cpu, mem: &mut Memory, op: SveOp) -> Result<(), CpuError> 
                 if lane_active(pred, i, esize) {
                     let a = softfp::flush_input(fmt, env, ((n >> (i * bits)) as u64) & mask);
                     let b = softfp::flush_input(fmt, env, ((m >> (i * bits)) as u64) & mask);
-                    let signalling = matches!(op, FpCmpOp::Ge | FpCmpOp::Gt);
+                    let absolute = matches!(op, FpCmpOp::Age | FpCmpOp::Agt);
+                    let (a, b) = if absolute { (fmt.abs(a), fmt.abs(b)) } else { (a, b) };
+                    let signalling = absolute || matches!(op, FpCmpOp::Ge | FpCmpOp::Gt);
                     softfp::raise_compare(fmt, a, b, signalling);
                     let cond = if fmt.is_nan(a) || fmt.is_nan(b) {
-                        matches!(op, FpCmpOp::Ne)
+                        matches!(op, FpCmpOp::Ne | FpCmpOp::Uo)
                     } else if esize == 1 {
                         let (_, z, c, _) = softfp::compare_f16_nzcv(a, b);
                         match op {
                             FpCmpOp::Eq => z,
                             FpCmpOp::Ne => !z,
-                            FpCmpOp::Ge => c,
-                            FpCmpOp::Gt => c && !z,
+                            FpCmpOp::Ge | FpCmpOp::Age => c,
+                            FpCmpOp::Gt | FpCmpOp::Agt => c && !z,
+                            FpCmpOp::Uo => false,
                         }
                     } else if esize == 2 {
                         let fa = f32::from_bits(a as u32);
@@ -4799,8 +5258,9 @@ pub fn exec(cpu: &mut Cpu, mem: &mut Memory, op: SveOp) -> Result<(), CpuError> 
                         match op {
                             FpCmpOp::Eq => fa == fb,
                             FpCmpOp::Ne => fa != fb,
-                            FpCmpOp::Ge => fa >= fb,
-                            FpCmpOp::Gt => fa > fb,
+                            FpCmpOp::Ge | FpCmpOp::Age => fa >= fb,
+                            FpCmpOp::Gt | FpCmpOp::Agt => fa > fb,
+                            FpCmpOp::Uo => false,
                         }
                     } else {
                         let fa = f64::from_bits(a);
@@ -4808,8 +5268,9 @@ pub fn exec(cpu: &mut Cpu, mem: &mut Memory, op: SveOp) -> Result<(), CpuError> 
                         match op {
                             FpCmpOp::Eq => fa == fb,
                             FpCmpOp::Ne => fa != fb,
-                            FpCmpOp::Ge => fa >= fb,
-                            FpCmpOp::Gt => fa > fb,
+                            FpCmpOp::Ge | FpCmpOp::Age => fa >= fb,
+                            FpCmpOp::Gt | FpCmpOp::Agt => fa > fb,
+                            FpCmpOp::Uo => false,
                         }
                     };
                     if cond {
@@ -4826,14 +5287,23 @@ pub fn exec(cpu: &mut Cpu, mem: &mut Memory, op: SveOp) -> Result<(), CpuError> 
                 .regs
                 .read_x_or_sp(rn)
                 .wrapping_add((i64::from(simm9) * (vl as i64 / 8)) as u64);
-            cpu.regs.p[pt as usize] = mem.read_u16(addr)?;
+            let value = if vl == 16 {
+                u32::from(mem.read_u16(addr)?)
+            } else {
+                mem.read_u32(addr)?
+            };
+            cpu.regs.write_p(pt, value);
         }
         SveOp::StrP { pt, rn, simm9 } => {
             let addr = cpu
                 .regs
                 .read_x_or_sp(rn)
                 .wrapping_add((i64::from(simm9) * (vl as i64 / 8)) as u64);
-            mem.write_u16(addr, cpu.regs.p[pt as usize])?;
+            if vl == 16 {
+                mem.write_u16(addr, cpu.regs.read_p(pt) as u16)?;
+            } else {
+                mem.write_u32(addr, cpu.regs.read_p(pt))?;
+            }
         }
         SveOp::IntImm { zdn, esize, op, imm } => {
             let bits = 8u32 << esize;
@@ -5098,17 +5568,22 @@ pub fn exec(cpu: &mut Cpu, mem: &mut Memory, op: SveOp) -> Result<(), CpuError> 
             esize,
             msz,
             signed,
+            first_fault,
         } => {
+            if first_fault {
+                return load_until_fault(cpu, mem, (zt, pg), (esize, msz, signed), true, |cpu, i| {
+                    lane_address(cpu, address, i, esize, msz)
+                });
+            }
             let bits = 8u32 << esize;
-            let pred = cpu.regs.p[pg as usize];
-            let mut out = 0u128;
+            let pred = cpu.regs.read_p(pg);
+            let mut out = [0u128; 2];
             for i in (0..(vl >> esize) as u32).filter(|&i| lane_active(pred, i, esize)) {
                 let addr = lane_address(cpu, address, i, esize, msz);
-                let val = load_element(mem, addr, msz, signed)? & lane_mask(bits);
-                out |= u128::from(val) << (i * bits);
+                put_lane(&mut out, i, bits, load_element(mem, addr, msz, signed)?);
             }
             // Written last: `Zt` may be the offset register.
-            cpu.regs.write_q(zt, out);
+            cpu.regs.write_z(zt, out);
         }
         SveOp::Scatter {
             zt,
@@ -5118,16 +5593,16 @@ pub fn exec(cpu: &mut Cpu, mem: &mut Memory, op: SveOp) -> Result<(), CpuError> 
             msz,
         } => {
             let bits = 8u32 << esize;
-            let pred = cpu.regs.p[pg as usize];
+            let pred = cpu.regs.read_p(pg);
             let active = || (0..(vl >> esize) as u32).filter(move |&i| lane_active(pred, i, esize));
             // Check every address before the first write.
             for i in active() {
                 mem.check_write(lane_address(cpu, address, i, esize, msz), 1 << msz)?;
             }
-            let src = cpu.regs.read_q(zt);
+            let src = cpu.regs.read_z(zt);
             for i in active() {
                 let addr = lane_address(cpu, address, i, esize, msz);
-                let val = (src >> (i * bits)) as u64;
+                let val = z_lane(src, i, bits);
                 match msz {
                     0 => mem.write_u8(addr, val as u8)?,
                     1 => mem.write_u16(addr, val as u16)?,
@@ -5301,19 +5776,19 @@ pub fn exec(cpu: &mut Cpu, mem: &mut Memory, op: SveOp) -> Result<(), CpuError> 
             msz,
             signed,
         } => {
-            let pred = cpu.regs.p[pg as usize];
+            let pred = cpu.regs.read_p(pg);
             let bits = 8u32 << esize;
             let lanes = (vl >> esize) as u32;
-            let mut out = 0u128;
+            let mut out = [0u128; 2];
             // The element is read once, and only when some lane is active.
             if (0..lanes).any(|i| lane_active(pred, i, esize)) {
                 let addr = cpu.regs.read_x_or_sp(rn).wrapping_add(u64::from(imm) << msz);
-                let val = load_element(mem, addr, msz, signed)? & lane_mask(bits);
+                let val = load_element(mem, addr, msz, signed)?;
                 for i in (0..lanes).filter(|&i| lane_active(pred, i, esize)) {
-                    out |= u128::from(val) << (i * bits);
+                    put_lane(&mut out, i, bits, val);
                 }
             }
-            cpu.regs.write_q(zt, out);
+            cpu.regs.write_z(zt, out);
         }
         SveOp::Ld1Quadword {
             zt,
@@ -5328,14 +5803,15 @@ pub fn exec(cpu: &mut Cpu, mem: &mut Memory, op: SveOp) -> Result<(), CpuError> 
                 ScalarOffset::Reg(rm) => cpu.regs.read_x(rm) << msz,
             };
             let base = cpu.regs.read_x_or_sp(rn).wrapping_add(offset);
-            // Always 16 bytes, whatever the vector length. A longer vector repeats them; today that is the register.
+            // Always 16 bytes, whatever the vector length, under the first segment's predicate bits.
             let bits = 8u32 << msz;
             let mut out = 0u128;
             for i in (0..16u32 >> msz).filter(|&i| lane_active(pred, i, msz)) {
                 let val = load_element(mem, base.wrapping_add(u64::from(i) << msz), msz, false)?;
                 out |= u128::from(val) << (i * bits);
             }
-            cpu.regs.write_q(zt, out);
+            // A longer vector repeats them.
+            cpu.regs.write_z(zt, [out, if vl == 16 { 0 } else { out }]);
         }
         SveOp::PredShiftVec {
             zdn,

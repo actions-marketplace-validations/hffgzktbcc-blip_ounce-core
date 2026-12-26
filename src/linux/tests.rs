@@ -1124,6 +1124,78 @@ fn two_waiting_threads_each_finish_their_own_wait_on_every_tier() {
     }
 }
 
+const TIMEORDER: &[u8] = include_bytes!("../../tests/linux-elf/bin/timeorder.elf");
+
+/// `timeorder.c`: timed waits run out in the order of their deadlines, not of their threads, and the time they ask for
+/// passes. `timeorder.expected` is what this same ELF prints under `qemu-aarch64` 8.2.2.
+#[test]
+fn timed_waits_run_out_in_the_order_of_their_deadlines_on_every_tier() {
+    let want = normalize_newlines(include_str!("../../tests/linux-elf/timeorder.expected"));
+    for tier in TIERS {
+        for deterministic in [false, true] {
+            let mut cap = Capture::default();
+            let opts = Options {
+                tier,
+                deterministic,
+                max_instructions: 100_000_000,
+                ..Options::default()
+            };
+            let argv = ["timeorder".to_string()];
+            let r = run(TIMEORDER, &argv, &opts, &mut cap, &mut |_| {});
+            let out = String::from_utf8_lossy(&cap.out);
+            assert_eq!(out, want, "{tier:?} deterministic={deterministic}: {r:?}");
+            assert_eq!(r.stop, Stop::Exited(0), "{tier:?} deterministic={deterministic}");
+        }
+    }
+}
+
+const TIMERREAD: &[u8] = include_bytes!("../../tests/linux-elf/bin/timerread.elf");
+
+/// `timerread.c`: a thread waiting in `read` on a timerfd holds up only itself. `timerread.expected` is what this same
+/// ELF prints under `qemu-aarch64` 8.2.2. Real time only: under `--deterministic` the read moves the clock at once.
+#[test]
+fn a_thread_reading_a_timerfd_does_not_hold_up_the_others_on_every_tier() {
+    let want = normalize_newlines(include_str!("../../tests/linux-elf/timerread.expected"));
+    for tier in TIERS {
+        let mut cap = Capture::default();
+        let opts = Options {
+            tier,
+            max_instructions: 2_000_000_000,
+            ..Options::default()
+        };
+        let argv = ["timerread".to_string()];
+        let r = run(TIMERREAD, &argv, &opts, &mut cap, &mut |_| {});
+        let out = String::from_utf8_lossy(&cap.out);
+        assert_eq!(out, want, "{tier:?}: {r:?}");
+        assert_eq!(r.stop, Stop::Exited(0), "{tier:?}");
+    }
+}
+
+const POLLYIELD: &[u8] = include_bytes!("../../tests/linux-elf/bin/pollyield.elf");
+
+/// `pollyield.c`: a loop that polls without waiting lets the child process or thread it waits for run.
+/// `pollyield.expected` is what this same ELF prints under `qemu-aarch64` 8.2.2.
+#[test]
+fn a_poll_that_finds_nothing_lets_the_one_it_waits_for_run_on_every_tier() {
+    let want = normalize_newlines(include_str!("../../tests/linux-elf/pollyield.expected"));
+    for tier in TIERS {
+        for deterministic in [false, true] {
+            let mut cap = Capture::default();
+            let opts = Options {
+                tier,
+                deterministic,
+                max_instructions: 100_000_000,
+                ..Options::default()
+            };
+            let argv = ["pollyield".to_string()];
+            let r = run(POLLYIELD, &argv, &opts, &mut cap, &mut |_| {});
+            let out = String::from_utf8_lossy(&cap.out);
+            assert_eq!(out, want, "{tier:?} deterministic={deterministic}: {r:?}");
+            assert_eq!(r.stop, Stop::Exited(0), "{tier:?} deterministic={deterministic}");
+        }
+    }
+}
+
 const POLLWAIT: &[u8] = include_bytes!("../../tests/linux-elf/bin/pollwait.elf");
 
 /// `pollwait.c`: a `ppoll` with no timeout waits for a pipe to fill or drain, a hang-up, a timer, an epoll instance, an
@@ -1402,8 +1474,7 @@ const STOPCONT: &[u8] = include_bytes!("../../tests/linux-elf/bin/stopcont.elf")
 
 /// `stopcont.c` (#1091): `SIGSTOP`, `SIGTSTP`, `SIGTTIN` and `SIGTTOU` stop a process, `SIGCONT` resumes it, and
 /// `wait4`, `waitid` and `SIGCHLD` report both. `stopcont.expected` is what the same calls print on real Linux
-/// (x86_64 6.18; `qemu-aarch64` 8.2.2 loses a stop's `si_status` and ignores `SA_NOCLDSTOP`), and CI runs this ELF
-/// on real AArch64 Linux.
+/// (x86_64 6.18; `qemu-aarch64` 8.2.2 ignores `SA_NOCLDSTOP`), and CI runs this ELF on real AArch64 Linux.
 #[test]
 fn processes_stop_and_continue_on_every_tier() {
     let want = normalize_newlines(include_str!("../../tests/linux-elf/stopcont.expected"));
@@ -3949,7 +4020,9 @@ fn thread_vfork_head(thread_text: &str) -> (GuestAsm, usize, usize, u64, u64, u6
     let parent_text = g.text("parent\n");
     let thread_msg = g.text(thread_text);
     let word = g.scratch(4);
-    let timeout = g.scratch(8);
+    // a `struct timespec` of 50 ms
+    let timeout = g.scratch(16);
+    g.data[timeout as usize + 8..][..8].copy_from_slice(&50_000_000u64.to_le_bytes());
     // clone(CLONE_VM | CLONE_FS | CLONE_FILES | CLONE_SIGHAND | CLONE_THREAD | CLONE_SYSVSEM, 0, 0, 0, 0)
     for w in load_imm(0, 0x5_0f00) {
         g.word(w);

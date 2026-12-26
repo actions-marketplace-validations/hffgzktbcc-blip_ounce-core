@@ -962,6 +962,10 @@ pub struct Process {
     pub(super) wait_timed: bool,
     /// Set by the runner on the retry of a timed wait that no other thread can end.
     pub(super) wait_expired: bool,
+    /// How long the select or epoll that has just asked to wait may still take.
+    pub(super) wait_for: Option<u128>,
+    /// What was left of the wait that ran out: its retried call lets this much time pass.
+    pub(super) wait_left: Option<u128>,
     /// Job control: set while a stop signal's default action holds the process, until `SIGCONT` or `SIGKILL`.
     pub(super) stopped: bool,
     /// A stop or continue that the runner has not yet told the parent of.
@@ -1288,6 +1292,8 @@ impl Process {
             }),
             wait_timed: false,
             wait_expired: false,
+            wait_for: None,
+            wait_left: None,
             stopped: false,
             job_event: None,
             host_files_limit: MAX_HOST_FILES_TOTAL,
@@ -5895,11 +5901,13 @@ impl Process {
                 let timer = self.select_next_timer(n, &want[0]);
                 if !expired {
                     self.wait_timed = timeout.is_some() || timer.is_some();
+                    self.wait_for = timer.into_iter().chain(timeout).min();
                     return fail(EAGAIN);
                 }
                 // no other thread can run: the first of the timer, an alarm and the timeout ends the wait
                 let alarm = self.alarm_ending_ready_wait();
-                let Some(wait) = timer.into_iter().chain(alarm).chain(timeout).min() else {
+                let timeout_left = timeout.map(|t| self.wait_left.map_or(t, |left| t.min(left)));
+                let Some(wait) = timer.into_iter().chain(alarm).chain(timeout_left).min() else {
                     self.wait_timed = false;
                     return fail(EAGAIN);
                 };
@@ -5909,7 +5917,8 @@ impl Process {
                 if let Some(stop) = self.alarm_before_rescan() {
                     return stop;
                 }
-                waited = wait;
+                // with what went by while other threads ran
+                waited = wait + timeout.zip(timeout_left).map_or(0, |(whole, left)| whole - left);
                 (ready, count) = self.select_scan(n, &want);
                 // the time has passed, so only a signal that ends this wait still counts: nothing starts it over
                 if count == 0 {
@@ -6446,11 +6455,13 @@ impl Process {
             let timer = self.epoll_next_timer(id);
             if !expired {
                 self.wait_timed = timeout.is_some() || timer.is_some();
+                self.wait_for = timer.into_iter().chain(timeout).min();
                 return fail(EAGAIN);
             }
             // no other thread can run: the first of the timer, an alarm and the timeout ends the wait
             let alarm = self.alarm_ending_ready_wait();
-            let Some(wait) = timer.into_iter().chain(alarm).chain(timeout).min() else {
+            let timeout_left = timeout.map(|t| self.wait_left.map_or(t, |left| t.min(left)));
+            let Some(wait) = timer.into_iter().chain(alarm).chain(timeout_left).min() else {
                 self.wait_timed = false;
                 return fail(EAGAIN);
             };
@@ -7640,6 +7651,12 @@ impl Process {
         if space < 8 || file.flags & O_NONBLOCK != 0 {
             return None;
         }
+        let wait = self.timerfd_time_left(id)?;
+        self.wait_on_clock(wait, "read a timerfd that expires in")
+    }
+
+    /// How long until timerfd `id` fires: `None` when it is disarmed or has already fired.
+    fn timerfd_time_left(&mut self, id: u64) -> Option<u128> {
         self.timerfd_sync(id);
         let expiry = {
             let timerfds = self.timerfds();
@@ -7647,9 +7664,29 @@ impl Process {
                 .get(&id)
                 .and_then(|t| t.next_expiry_ns.filter(|_| t.expirations == 0))
         };
-        let expiry = expiry?;
-        let wait = expiry.saturating_sub(self.timerfd_now(id));
-        self.wait_on_clock(wait, "read a timerfd that expires in")
+        Some(expiry?.saturating_sub(self.timerfd_now(id)))
+    }
+
+    /// When the timer fires, in guest monotonic nanoseconds, that the call `nr` would now sleep the host for: a
+    /// blocking read of an armed timerfd, in real time. `--deterministic` moves the clock instead, which costs the
+    /// other threads nothing.
+    pub(super) fn timer_read_due(&mut self, nr: u64, a: &[u64; 6], mmu: &Memory) -> Option<u128> {
+        if self.deterministic_ticks.is_some() {
+            return None;
+        }
+        let space = match nr {
+            SYS_READ => a[2],
+            SYS_READV => iov_total(a[1], a[2], mmu),
+            SYS_PREADV2 if a[3] == u64::MAX && a[5] as u32 & RWF_NOWAIT == 0 => iov_total(a[1], a[2], mmu),
+            _ => return None,
+        };
+        let file = u32::try_from(a[0]).ok().and_then(|fd| self.file_of(fd))?;
+        let FileKind::TimerFd(id) = file.kind else { return None };
+        if space < 8 || file.flags & O_NONBLOCK != 0 {
+            return None;
+        }
+        let left = self.timerfd_time_left(id).filter(|&left| left > 0)?;
+        Some(self.clock_ns(1).saturating_add(left))
     }
 
     /// `wait` nanoseconds went by: moves the virtual clock, which each process has of its own under
@@ -8392,6 +8429,12 @@ impl Process {
         })
     }
 
+    /// The guest's clock `clk` (0: real time, 1: monotonic) in nanoseconds.
+    pub(super) fn clock_ns(&self, clk: u64) -> u128 {
+        self.clock_now(clk)
+            .map_or(0, |(sec, nsec)| u128::from(sec) * 1_000_000_000 + u128::from(nsec))
+    }
+
     fn sys_clock_gettime(&mut self, clk: u64, ts: u64, mmu: &mut Memory) -> i64 {
         let Some((sec, nsec)) = self.clock_now(clk) else {
             return -EINVAL;
@@ -8505,6 +8548,7 @@ impl Process {
             // an interval timer is what can still end the wait when no thread can run
             let alarm = self.alarm_ending_ready_wait();
             self.wait_timed = alarm.is_some();
+            self.wait_for = alarm;
             if expired && let Some(wait) = alarm {
                 if let Some(stop) = self.wait_on_clock(wait, "asked rt_sigsuspend to wait") {
                     return stop;
