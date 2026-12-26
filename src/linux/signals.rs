@@ -93,6 +93,15 @@ pub(super) enum SigWait {
     },
     /// A blocking `read` of a signalfd.
     Read(SignalRead),
+    /// A `read`, `write` or `flock` with nothing to do yet, which takes no signal.
+    Io,
+    /// A `nanosleep` that other processes run beside.
+    Sleep {
+        /// When it ends, on the `ITIMER_REAL` clock.
+        deadline: u128,
+        /// The `--deterministic` clock once it is over.
+        end_ticks: u64,
+    },
     /// A `pselect6`, `epoll_pwait` or signalfd `ppoll` with nothing ready, which takes no signal. The call's mask is in
     /// force while it waits; `saved` is the thread's own.
     Ready { saved: u64 },
@@ -113,14 +122,15 @@ impl SigWait {
         match self {
             Self::Timed { set, .. } => *set,
             Self::Read(read) => read.mask.get(),
-            Self::Ready { .. } => 0,
+            Self::Io | Self::Ready { .. } | Self::Sleep { .. } => 0,
         }
     }
 
     fn deadline(&self) -> Option<u128> {
         match self {
             Self::Timed { deadline, .. } => *deadline,
-            Self::Read(_) | Self::Ready { .. } => None,
+            Self::Sleep { deadline, .. } => Some(*deadline),
+            Self::Read(_) | Self::Io | Self::Ready { .. } => None,
         }
     }
 }
@@ -352,6 +362,7 @@ impl Process {
     pub(super) fn retire_thread(&mut self, dead_tid: u32, next_tid: u32) {
         self.signals.retain(|p| p.target_tid != Some(dead_tid));
         self.sigwaits.remove(&dead_tid);
+        self.write_done.remove(&dead_tid);
         if dead_tid == self.current_tid {
             let (mask, alt) = self
                 .thread_sigstate
@@ -566,7 +577,7 @@ impl Process {
     /// The outcome of a write that returned `written`. As on Linux, a write that found no reader sends `SIGPIPE` to the
     /// writing thread, and is `EPIPE` if the process lives to see it.
     pub(super) fn sigpipe_after(&mut self, written: i64) -> Outcome {
-        if written != -EPIPE {
+        if !std::mem::take(&mut self.reader_left) && written != -EPIPE {
             return Outcome::Return(written);
         }
         let mut info = [0u8; 48];
@@ -575,7 +586,7 @@ impl Process {
         info[16..20].copy_from_slice(&self.pid.to_le_bytes());
         info[20..24].copy_from_slice(&(UID as u32).to_le_bytes());
         match self.send_signal(SIGPIPE, Some(self.current_tid), Some(info)) {
-            Outcome::Return(_) => Outcome::Return(-EPIPE),
+            Outcome::Return(_) => Outcome::Return(written),
             ended => ended,
         }
     }
@@ -826,6 +837,50 @@ impl Process {
         }
     }
 
+    /// Ends the current thread's wait for a handled signal: with `EINTR`, or with `SA_RESTART` to run the call again
+    /// after the handler. The flags of the handler that is framed first decide, as in the kernel.
+    fn interrupted(&mut self) -> Outcome {
+        self.sigwaits.remove(&self.current_tid);
+        // a write part way answers what went in, and is not run again
+        if let Some(done) = self.write_done.remove(&self.current_tid) {
+            return Outcome::Return(done as i64);
+        }
+        let restart = self.next_signal_for_current(!self.signal_mask).is_some_and(|i| {
+            let action = self.sigactions[self.signals[i].sig as usize];
+            u64::from_le_bytes(action[8..16].try_into().unwrap()) & SA_RESTART != 0
+        });
+        if restart {
+            Outcome::Restart
+        } else {
+            Outcome::Return(-EINTR)
+        }
+    }
+
+    /// A `read`, `write` or `flock` found nothing to do and is about to wait, again perhaps. `None` lets it wait, as
+    /// a wait that a signal ends; otherwise a handled signal, or what the alarm did, ends it now.
+    pub(super) fn wait_for_io(&mut self) -> Option<Outcome> {
+        let tid = self.current_tid;
+        let nothing_can_run = std::mem::take(&mut self.wait_expired);
+        self.sigwaits.insert(tid, SigWait::Io);
+        if nothing_can_run && let Some(stop) = self.pass_time_in_wait(tid) {
+            return Some(stop);
+        }
+        if self.itimer_due() {
+            let fired = self.fire_itimer();
+            if fired != Outcome::Return(0) {
+                return Some(fired);
+            }
+        }
+        self.wait_interrupted(tid).then(|| self.interrupted())
+    }
+
+    /// A `read`, `write` or `flock` got its answer: whatever wait it was in is over.
+    pub(super) fn end_io_wait(&mut self) {
+        if matches!(self.sigwaits.get(&self.current_tid), Some(SigWait::Io)) {
+            self.sigwaits.remove(&self.current_tid);
+        }
+    }
+
     /// `rt_sigtimedwait(set, info, timeout, sigsetsize)`, behind `sigwait`, `sigwaitinfo` and `sigtimedwait`, with
     /// the kernel's errno order. A call that has to wait answers [`Outcome::WaitForSignal`]: the runner blocks the
     /// thread and runs the call again once [`Process::signal_wait_ready`] says so, or once no guest task can run.
@@ -885,6 +940,63 @@ impl Process {
         })
     }
 
+    /// A sleep of `ns` while other threads or processes run: the thread waits, as in an `rt_sigtimedwait` of no signals, until
+    /// the time has passed or a handled signal ends it with `EINTR`, writing the time left to `rem` (0: nowhere).
+    pub(super) fn sleep_beside(&mut self, ns: u128, rem: u64, mmu: &mut Memory) -> Outcome {
+        let tid = self.current_tid;
+        let nothing_can_run = std::mem::take(&mut self.wait_expired);
+        let asleep = self.sigwaits.get(&tid);
+        let waited = matches!(asleep, Some(SigWait::Sleep { .. }));
+        // `ns` counts only when the sleep begins: an absolute one asks for less each time it is run again
+        let (deadline, end_ticks) = match asleep {
+            Some(&SigWait::Sleep { deadline, end_ticks }) => (deadline, end_ticks),
+            _ => {
+                let deadline = self.itimer_now().saturating_add(ns);
+                let whole = u64::try_from(ns.div_ceil(1_000_000)).unwrap_or(u64::MAX);
+                let end_ticks = self.deterministic_ticks.unwrap_or(0).saturating_add(whole);
+                self.sigwaits.insert(tid, SigWait::Sleep { deadline, end_ticks });
+                (deadline, end_ticks)
+            }
+        };
+        if nothing_can_run && let Some(stop) = self.pass_time_in_wait(tid) {
+            return stop;
+        }
+        if self.itimer_due() {
+            let fired = self.fire_itimer();
+            if fired != Outcome::Return(0) {
+                return fired;
+            }
+        }
+        let left = deadline.saturating_sub(self.itimer_now());
+        if left == 0 {
+            self.sigwaits.remove(&tid);
+            self.slept = waited;
+            // other processes' instructions count towards the end; this guest clock still shows the whole sleep
+            if let Some(ticks) = &mut self.deterministic_ticks {
+                *ticks = (*ticks).max(end_ticks);
+            }
+            return Outcome::Return(0);
+        }
+        if self.wait_interrupted(tid) {
+            self.sigwaits.remove(&tid);
+            if rem != 0
+                && (mmu.write_u64(rem, (left / 1_000_000_000) as u64).is_err()
+                    || mmu
+                        .write_u64(rem.wrapping_add(8), (left % 1_000_000_000) as u64)
+                        .is_err())
+            {
+                return Outcome::Return(-EFAULT);
+            }
+            return Outcome::Return(-EINTR);
+        }
+        Outcome::WaitForSignal
+    }
+
+    /// Whether thread `tid` is in a sleep that waits: the process has to finish that call.
+    pub(super) fn is_asleep(&self, tid: u32) -> bool {
+        matches!(self.sigwaits.get(&tid), Some(SigWait::Sleep { .. }))
+    }
+
     /// Runs a `read` of a signalfd: takes as many of the mask's pending signals as the buffers have room for, one
     /// `signalfd_siginfo` each, with no handler run. With none to take, a blocking read answers
     /// [`Outcome::WaitForSignal`], as `rt_sigtimedwait` does, until there is one or a handler is due. The handler
@@ -927,17 +1039,7 @@ impl Process {
         } else if nonblock {
             -EAGAIN
         } else if self.wait_interrupted(tid) {
-            self.sigwaits.remove(&tid);
-            // the flags of the handler that is framed first decide, as in the kernel
-            let restart = self.next_signal_for_current(!self.signal_mask).is_some_and(|i| {
-                let action = self.sigactions[self.signals[i].sig as usize];
-                u64::from_le_bytes(action[8..16].try_into().unwrap()) & SA_RESTART != 0
-            });
-            return if restart {
-                Outcome::Restart
-            } else {
-                Outcome::Return(-EINTR)
-            };
+            return self.interrupted();
         } else {
             return Outcome::WaitForSignal;
         };
@@ -1034,6 +1136,7 @@ impl Process {
     pub(super) fn signal_wait_name(&self) -> &'static str {
         match self.sigwaits.get(&self.current_tid) {
             Some(SigWait::Read(_)) => "to read a signalfd",
+            Some(SigWait::Sleep { .. }) => "in nanosleep",
             _ => "in sigtimedwait",
         }
     }
@@ -1205,6 +1308,8 @@ impl Process {
         let (timeout, what) = match self.sigwaits.get(&tid)? {
             SigWait::Timed { deadline, .. } => (deadline.map(|d| d.saturating_sub(now)), "asked sigtimedwait to wait"),
             SigWait::Read(_) => (None, "asked a signalfd read to wait"),
+            SigWait::Io => (None, "asked a blocked read or write to wait"),
+            SigWait::Sleep { deadline, .. } => (Some(deadline.saturating_sub(now)), "asked to sleep"),
             // `pselect6` and `epoll_pwait` let their own time pass
             SigWait::Ready { .. } => return None,
         };

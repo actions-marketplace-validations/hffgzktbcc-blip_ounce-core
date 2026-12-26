@@ -23,8 +23,6 @@ pub const SYS_CLONE: u64 = 220;
 pub const SYS_PRCTL: u64 = 167;
 const SYS_SET_ROBUST_LIST: u64 = 99;
 pub const SYS_GET_ROBUST_LIST: u64 = 100;
-const SYS_NANOSLEEP: u64 = 101;
-const SYS_CLOCK_NANOSLEEP: u64 = 115;
 const PR_SET_NAME: u64 = 15;
 const PR_GET_NAME: u64 = 16;
 
@@ -198,6 +196,8 @@ struct Thread {
     futex_deadline: Option<u128>,
     /// When a timed select or epoll wait ends, kept while its call is tried again.
     io_deadline: Option<u128>,
+    /// What the deadline above is measured from when other threads run on past it (`Process::wait_began`).
+    wait_began: u64,
     /// When the timer fires whose read this thread has put off, so that others run first.
     timer_due: Option<u128>,
     /// Blocked in `wait4` for a child of its process: another task's exit wakes it.
@@ -220,6 +220,28 @@ impl Thread {
             && !self.waiting_child
             && self.waiting_signal.is_none()
             && self.vfork_child.is_none()
+    }
+
+    /// Ends this thread's timed wait if it ends no later than `now`, and returns that end: a futex wait returns
+    /// `-ETIMEDOUT`, a select or epoll wait stops waiting (`io_expired`, so its retried call times out).
+    fn end_wait_due_by(&mut self, now: u128) -> Option<u128> {
+        if self.wait.as_ref().is_some_and(|w| w.timed) {
+            let end = self.futex_deadline.unwrap_or(0);
+            (end <= now).then(|| {
+                self.wait = None;
+                if let Some(r) = self.regs.as_mut() {
+                    r.write_x(0, (-ETIMEDOUT) as u64);
+                }
+                end
+            })
+        } else {
+            let end = self.io_deadline.unwrap_or(0);
+            (self.io_blocked && self.io_timed && end <= now).then(|| {
+                self.io_blocked = false;
+                self.io_expired = true;
+                end
+            })
+        }
     }
 }
 
@@ -255,6 +277,8 @@ pub struct Threads {
     pi_waits: u64,
     /// Wakes that the other processes may have waiters for.
     elsewhere: Vec<RemoteWake>,
+    /// Instructions the running thread has executed since it was given the CPU, system calls and all.
+    turn: usize,
 }
 
 impl Default for Threads {
@@ -277,6 +301,7 @@ impl Threads {
                 io_expired: false,
                 futex_deadline: None,
                 io_deadline: None,
+                wait_began: 0,
                 timer_due: None,
                 waiting_child: false,
                 waiting_signal: None,
@@ -291,6 +316,7 @@ impl Threads {
             rng: None,
             pi_waits: 0,
             elsewhere: Vec::new(),
+            turn: 0,
         }
     }
 
@@ -325,6 +351,7 @@ impl Threads {
                 io_expired: false,
                 futex_deadline: None,
                 io_deadline: None,
+                wait_began: 0,
                 timer_due: None,
                 waiting_child: false,
                 waiting_signal: None,
@@ -339,6 +366,7 @@ impl Threads {
             rng: None,
             pi_waits: 0,
             elsewhere: Vec::new(),
+            turn: 0,
         }
     }
 
@@ -422,10 +450,11 @@ impl Threads {
         ends.min_by_key(|&(at, futex)| (at, !futex))
     }
 
-    /// Records when the futex wait that thread `tid` has just asked for ends.
-    pub fn set_futex_deadline(&mut self, tid: u32, deadline: Option<u128>) {
+    /// Records when the futex wait that thread `tid` has just asked for ends, and when it began.
+    pub fn set_futex_deadline(&mut self, tid: u32, deadline: Option<u128>, began: u64) {
         if let Some(t) = self.list.iter_mut().find(|t| t.tid == tid) {
             t.futex_deadline = deadline;
+            t.wait_began = began;
         }
     }
 
@@ -435,9 +464,12 @@ impl Threads {
     }
 
     /// The running thread's select or epoll asks to wait until `deadline`; a call tried again keeps its first end.
-    pub fn bound_io_deadline(&mut self, deadline: u128) {
-        let end = &mut self.list[self.current].io_deadline;
-        *end = Some(end.map_or(deadline, |first| first.min(deadline)));
+    pub fn bound_io_deadline(&mut self, deadline: u128, began: u64) {
+        let thread = &mut self.list[self.current];
+        if thread.io_deadline.is_none() {
+            thread.wait_began = began;
+        }
+        thread.io_deadline = Some(thread.io_deadline.map_or(deadline, |first| first.min(deadline)));
     }
 
     /// The running thread's call finished without waiting.
@@ -460,25 +492,15 @@ impl Threads {
         waits
     }
 
-    /// Expires the timed waits of this task that end soonest: a futex wait returns `-ETIMEDOUT` and a select or
-    /// epoll wait stops waiting (`io_expired`, so its retried call times out). The first expired thread becomes
-    /// current. The runner calls this only when no guest task can run, so a timed wait does not expire while a
-    /// forked child task could still run and wake the waiter.
+    /// No guest task can run: ends the timed waits of this task that end soonest, and the first thread so woken
+    /// becomes current.
     pub fn expire_timed_waits(&mut self) -> bool {
         let Some((due, _)) = self.next_deadline() else {
             return false;
         };
         let mut expired = None;
         for (i, t) in self.list.iter_mut().enumerate() {
-            if t.wait.as_ref().is_some_and(|w| w.timed) && t.futex_deadline.unwrap_or(0) <= due {
-                t.wait = None;
-                if let Some(r) = t.regs.as_mut() {
-                    r.write_x(0, (-ETIMEDOUT) as u64);
-                }
-                expired.get_or_insert(i);
-            } else if t.io_blocked && t.io_timed && t.io_deadline.unwrap_or(0) <= due {
-                t.io_blocked = false;
-                t.io_expired = true;
+            if t.end_wait_due_by(due).is_some() {
                 expired.get_or_insert(i);
             }
         }
@@ -489,6 +511,17 @@ impl Threads {
             }
             None => false,
         }
+    }
+
+    /// Ends the timed waits whose time has come though other threads can still run: Linux does not hold a timeout
+    /// back for them. `clock` gives the time to compare a wait with, from when it began. Returns the latest end among
+    /// the waits ended.
+    pub fn expire_due_waits(&mut self, clock: impl Fn(u64) -> u128) -> Option<u128> {
+        let timed = |t: &&mut Thread| t.wait.as_ref().is_some_and(|w| w.timed) || t.io_blocked && t.io_timed;
+        (self.list.iter_mut())
+            .filter(timed)
+            .filter_map(|t| t.end_wait_due_by(clock(t.wait_began)))
+            .max()
     }
 
     /// Enters this task at its first runnable thread at or after `current` (wrapping), loading its
@@ -544,6 +577,7 @@ impl Threads {
             io_expired: false,
             futex_deadline: None,
             io_deadline: None,
+            wait_began: 0,
             timer_due: None,
             waiting_child: false,
             waiting_signal: None,
@@ -659,16 +693,30 @@ impl Threads {
                 cpu.regs.write_x(0, 0);
                 self.switch_from_current(cpu)
             }
-            // while another thread can run, a sleep lets it: the sleeper continues after a turn
-            SYS_NANOSLEEP | SYS_CLOCK_NANOSLEEP if self.runnable_count() > 1 => {
-                cpu.regs.write_x(0, 0);
-                self.switch_from_current(cpu)
-            }
             SYS_EXIT => self.exit_thread(a[0] as i32, cpu, mmu),
             // the subreaper options are the process's, not a thread's
             SYS_PRCTL if matches!(a[0], PR_SET_CHILD_SUBREAPER | PR_GET_CHILD_SUBREAPER) => Step::NotMine,
             SYS_PRCTL => self.prctl(a, mmu),
             _ => Step::NotMine,
+        }
+    }
+
+    /// Whether the process has a thread besides the running one.
+    pub fn has_others(&self) -> bool {
+        self.list.len() > 1
+    }
+
+    /// Counts `n` instructions to the running thread's turn.
+    pub fn count_turn(&mut self, n: usize) {
+        self.turn = self.turn.saturating_add(n);
+    }
+
+    /// Takes the CPU from a thread whose turn is over. Each system call starts a new slice, so without this a thread
+    /// that makes calls often would never reach the end of one, and would keep the CPU from the others.
+    pub fn end_long_turn(&mut self, cpu: &mut Cpu) {
+        if self.turn >= QUANTUM {
+            self.turn = 0;
+            self.preempt(cpu);
         }
     }
 
@@ -815,6 +863,7 @@ impl Threads {
             io_expired: false,
             futex_deadline: None,
             io_deadline: None,
+            wait_began: 0,
             timer_due: None,
             waiting_child: false,
             waiting_signal: None,
@@ -1247,6 +1296,7 @@ impl Threads {
         self.current = pick;
         if let Some(regs) = self.list[pick].regs.take() {
             cpu.regs = *regs;
+            self.turn = 0;
         }
         // a thread switch clears the local exclusive monitor, so an interrupted LDXR/STXR pair retries
         cpu.exclusive = None;

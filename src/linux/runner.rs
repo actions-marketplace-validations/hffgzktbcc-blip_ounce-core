@@ -391,15 +391,18 @@ pub(super) fn handle_svc(
             proc.clock_ns(1).saturating_add(left)
         })
     });
+    // a sleep that waits is the process's to finish, whatever its other threads can do by now
+    let asleep = matches!(nr, SYS_NANOSLEEP | SYS_CLOCK_NANOSLEEP) && proc.is_asleep(tid_before);
     let step = match deadline {
         Err(errno) => Step::Return(errno),
+        Ok(_) if asleep => Step::NotMine,
         Ok(_) => match guarded(|| threads.syscall(nr, args, cpu, mmu)) {
             Ok(s) => s,
             Err(why) => return SvcAction::Stop(SvcStop::Panic { nr, why }),
         },
     };
     if nr == SYS_FUTEX {
-        threads.set_futex_deadline(tid_before, deadline.unwrap_or(None));
+        threads.set_futex_deadline(tid_before, deadline.unwrap_or(None), proc.wait_began());
     }
     match step {
         Step::NotMine => {}
@@ -464,7 +467,7 @@ pub(super) fn handle_svc(
             len_ptr: args[2],
         };
     }
-    let outcome = match guarded(|| proc.dispatch(nr, args, mmu, out)) {
+    let mut outcome = match guarded(|| proc.dispatch(nr, args, mmu, out)) {
         Ok(o) => o,
         Err(why) => return SvcAction::Stop(SvcStop::Panic { nr, why }),
     };
@@ -476,7 +479,13 @@ pub(super) fn handle_svc(
         || (matches!(nr, SYS_PREADV2 | SYS_PWRITEV2) && args[5] as u32 & RWF_NOWAIT == 0);
     // a held `flock` also waits without LOCK_NB, whatever the descriptor's O_NONBLOCK says
     let locked = nr == SYS_FLOCK && args[1] as u32 & LOCK_NB == 0;
-    let blocked = outcome == Outcome::Return(-EAGAIN) && (locked || (waits && proc.is_blocking_stream(args[0])));
+    let mut blocked = outcome == Outcome::Return(-EAGAIN) && (locked || (waits && proc.is_blocking_stream(args[0])));
+    // a handled signal ends such a wait, or restarts the call
+    if !blocked {
+        proc.end_io_wait();
+    } else if let Some(ends) = proc.wait_for_io() {
+        (outcome, blocked) = (ends, false);
+    }
     // `pselect6`, `ppoll`, `epoll_pwait` and `rt_sigsuspend` answer EAGAIN only to ask the thread to wait
     let selecting = matches!(nr, SYS_PSELECT6 | SYS_PPOLL | SYS_EPOLL_PWAIT | SYS_RT_SIGSUSPEND)
         && outcome == Outcome::Return(-EAGAIN);
@@ -490,11 +499,15 @@ pub(super) fn handle_svc(
         }
     }
     if blocked || selecting {
+        // a write that put some bytes in: a reader of this process can take them
+        if proc.wrote_part {
+            threads.io_changed();
+        }
         // x0 still holds the descriptor: back up onto the `svc` so the call runs again when the thread resumes
         cpu.regs.pc = pc;
         *syscalls -= 1;
         if let Some(wait) = proc.wait_for.take().filter(|_| selecting) {
-            threads.bound_io_deadline(proc.clock_ns(1).saturating_add(wait));
+            threads.bound_io_deadline(proc.clock_ns(1).saturating_add(wait), proc.wait_began());
         }
         return match threads.block_on_io(cpu, selecting && proc.wait_timed) {
             Step::Deadlock(why) => SvcAction::Blocked { pc, why },
@@ -1006,6 +1019,19 @@ impl TaskTable {
                     proc.set_retired_instructions(retired);
                 }
                 threads.wake_signal_waiters(|tid| proc.signal_wait_ready(tid));
+            }
+        }
+    }
+
+    /// Ends the timed waits whose time has come in every process, though threads can still run.
+    fn expire_due_waits(&mut self, retired: u64) {
+        for Task { proc, threads, .. } in &mut self.tasks {
+            if proc.stopped || threads.next_deadline().is_none() {
+                continue;
+            }
+            proc.set_retired_instructions(retired);
+            if let Some(end) = threads.expire_due_waits(|began| proc.wait_clock_ns(began)) {
+                proc.virtual_time_reaches(end);
             }
         }
     }
@@ -1693,10 +1719,10 @@ fn run_traced(
                 syscalls,
             );
         }
-        // A process that shares memory may spin until another one stores to it, so it cannot keep the CPU.
+        // As on Linux, a process that only computes does not keep the CPU from another that can run.
         if insns - since >= PROCESS_QUANTUM && tasks.current().proc.pid == running {
             since = insns;
-            if tasks.current().mmu.borrow().has_shared() && tasks.other_task_runnable() {
+            if tasks.other_task_runnable() {
                 tasks.switch_to_runnable(&mut cpu);
             }
         }
@@ -1752,11 +1778,13 @@ fn run_traced(
         if opts.deterministic {
             cpu.counter_ticks = cpu.counter_ticks.max(insns);
         }
+        task.threads.end_long_turn(&mut cpu);
         // an `alarm`/`setitimer` expiry is noticed between slices, system call or not
         task.proc.switch_thread(task.threads.current_tid());
         task.proc.set_retired_instructions(insns);
         // what the last slice or system call did may let a blocked `rt_sigtimedwait` return
         tasks.wake_signal_waiters(Some(insns));
+        tasks.expire_due_waits(insns);
         let task = tasks.current();
         let pending_action = if task.proc.itimer_due() {
             let outcome = task.proc.fire_itimer();
@@ -1880,6 +1908,7 @@ fn run_traced(
         };
         quantum_used = 0;
         insns += n as u64;
+        task.threads.count_turn(n);
         match exit {
             BlockExit::Svc { svc_id } => {
                 task.proc.set_retired_instructions(insns);
@@ -1894,7 +1923,9 @@ fn run_traced(
                 let tid_before = task.threads.current_tid();
                 let trace: Option<&mut dyn FnMut(&str)> = if opts.trace_syscalls { Some(log) } else { None };
                 let next_pid = tasks.next_pid;
+                let beside = tasks.tasks.len() > 1 || tasks.current().threads.has_others();
                 let task = tasks.current();
+                task.proc.beside = beside;
                 task.threads.raise_next_tid(next_pid);
                 // Bound first, not matched on directly: the address-space borrow must end before an
                 // arm forks, execs or exits (a CLONE_VM child borrows the same address space).
@@ -1943,7 +1974,11 @@ fn run_traced(
                         // (a thread switch inside the call has already been the yield)
                         let switched = task.threads.current_tid() != tid_before;
                         let waited = task.threads.is_io_blocked(tid_before);
-                        if polled && !switched {
+                        let wrote_part = std::mem::take(&mut task.proc.wrote_part);
+                        // a sleep that waited has had its turn: handing over again could give the CPU to a
+                        // process that only computes and so never gives it back
+                        let slept = std::mem::take(&mut task.proc.slept);
+                        if polled && !switched && !slept {
                             // every system call starts a new slice, so a zero-timeout wait loop is never
                             // preempted: a sibling thread that may send the signal gets a turn here
                             if empty_signalfd
@@ -1958,8 +1993,8 @@ fn run_traced(
                         // the call may have written to or closed a pipe or socket that a blocked
                         // reader in another task waits on (its own task's waiters already woke inside). A call
                         // that only began to wait did neither: waking for it has waiting threads take turns for
-                        // ever, and their timeouts never run out
-                        if !(switched && waited) {
+                        // ever, and their timeouts never run out. A write that put some bytes in before waiting did write
+                        if wrote_part || !(switched && waited) {
                             tasks.wake_io_waiters();
                         }
                         continue;
@@ -2013,6 +2048,9 @@ fn run_traced(
                         // a call that stopped the process too: the top of the loop takes it from here
                         if tasks.current().proc.stopped {
                             continue;
+                        }
+                        if std::mem::take(&mut tasks.current().proc.wrote_part) {
+                            tasks.wake_io_waiters();
                         }
                         if tasks.switch_to_runnable(&mut cpu) {
                             continue;

@@ -1012,6 +1012,45 @@ fn access_x_ok_under_root_follows_the_execute_bit_on_every_tier() {
     }
 }
 
+const FILETIMES: &[u8] = include_bytes!("../../tests/linux-elf/bin/filetimes.elf");
+
+/// `filetimes.c`: a file under `--root` keeps its host date, a new scratch file is dated now, and writes, touches and
+/// directory changes move the date. `filetimes.expected` is what this same ELF prints under `qemu-aarch64` 8.2.2.
+/// Under `--deterministic` every file still reads the virtual clock, whatever the host says.
+#[test]
+fn file_dates_are_real_outside_deterministic_mode_on_every_tier() {
+    let want = normalize_newlines(include_str!("../../tests/linux-elf/filetimes.expected"));
+    let args: Vec<String> = ["filetimes", "/old"].map(String::from).to_vec();
+    for tier in TIERS {
+        let dir = std::env::temp_dir().join(format!("ounce_filetimes_{}_{tier:?}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("old"), b"x").unwrap();
+        let long_ago = std::time::UNIX_EPOCH + std::time::Duration::from_secs(1_000_000_000);
+        let old = std::fs::File::options().write(true).open(dir.join("old")).unwrap();
+        old.set_modified(long_ago).unwrap();
+        drop(old);
+        let run_in = |deterministic| {
+            let mut cap = Capture::default();
+            let opts = Options {
+                tier,
+                root: Some(dir.clone()),
+                deterministic,
+                ..Options::default()
+            };
+            let r = run(FILETIMES, &args, &opts, &mut cap, &mut |_| {});
+            (r, String::from_utf8_lossy(&cap.out).into_owned())
+        };
+        let (real, out) = run_in(false);
+        let (virtual_time, fixed) = run_in(true);
+        std::fs::remove_dir_all(&dir).unwrap();
+        assert_eq!(out, want, "{tier:?}: {real:?}");
+        assert!(
+            fixed.starts_with("root_mtime=1700000000\nstatx_agrees=1\n"),
+            "{tier:?}: {fixed} {virtual_time:?}"
+        );
+    }
+}
+
 const BIGMAP: &[u8] = include_bytes!("../../tests/linux-elf/bin/bigmap.elf");
 
 /// `bigmap.c`: one `mmap` of 768 MiB that is only partly written, as `samtools sort` makes. `bigmap.expected` is what
@@ -1023,6 +1062,219 @@ fn a_large_mapping_partly_written_works_as_on_linux_on_every_tier() {
         let (r, out) = go(BIGMAP, &["bigmap"], tier);
         assert_eq!(out, want, "{tier:?}: {r:?}");
         assert_eq!(r.stop, Stop::Exited(0), "{tier:?}: {r:?}");
+    }
+}
+
+const DEEPSTACK: &[u8] = include_bytes!("../../tests/linux-elf/bin/deepstack.elf");
+
+/// `deepstack.c`: about 6 MiB of stack, as deep recursion uses, and the stack limit a program reads.
+/// `deepstack.expected` is what this same ELF prints under `qemu-aarch64` 8.2.2.
+#[test]
+fn a_program_has_the_stack_linux_gives_it_on_every_tier() {
+    let want = normalize_newlines(include_str!("../../tests/linux-elf/deepstack.expected"));
+    for tier in TIERS {
+        let (r, out) = go(DEEPSTACK, &["deepstack"], tier);
+        assert_eq!(out, want, "{tier:?}: {r:?}");
+        assert_eq!(r.stop, Stop::Exited(0), "{tier:?}: {r:?}");
+    }
+}
+
+const BLOCKEDIO: &[u8] = include_bytes!("../../tests/linux-elf/bin/blockedio.elf");
+
+/// `blockedio.c`: signals that arrive while a plain `read` or `write` waits on a pipe, from an alarm and from another
+/// process. `blockedio.expected` is what this same ELF prints under `qemu-aarch64` 8.2.2.
+#[test]
+fn a_signal_ends_or_restarts_a_waiting_read_as_on_linux_on_every_tier() {
+    let want = normalize_newlines(include_str!("../../tests/linux-elf/blockedio.expected"));
+    for tier in TIERS {
+        let (r, out) = go(BLOCKEDIO, &["blockedio"], tier);
+        assert_eq!(out, want, "{tier:?}: {r:?}");
+        assert_eq!(r.stop, Stop::Exited(0), "{tier:?}: {r:?}");
+    }
+}
+
+const FORKRANDOM: &[u8] = include_bytes!("../../tests/linux-elf/bin/forkrandom.elf");
+
+/// `forkrandom.c`: a parent and two children each draw from `getrandom` and `/dev/urandom`, and none of the draws
+/// repeats another, with and without `--deterministic`. `forkrandom.expected` is the `qemu-aarch64` 8.2.2 output.
+#[test]
+fn forked_processes_do_not_repeat_each_others_random_bytes_on_every_tier() {
+    let want = normalize_newlines(include_str!("../../tests/linux-elf/forkrandom.expected"));
+    for tier in TIERS {
+        for deterministic in [false, true] {
+            let mut cap = Capture::default();
+            let opts = Options {
+                tier,
+                deterministic,
+                ..Options::default()
+            };
+            let r = run(FORKRANDOM, &["forkrandom".to_string()], &opts, &mut cap, &mut |_| {});
+            let out = String::from_utf8_lossy(&cap.out);
+            assert_eq!(out, want, "{tier:?} deterministic={deterministic}: {r:?}");
+            assert_eq!(r.stop, Stop::Exited(0), "{tier:?} deterministic={deterministic}: {r:?}");
+        }
+    }
+}
+
+/// `pwritev2` with `RWF_NOWAIT` on a blocking pipe takes what fits and answers: it must not leave the call half done,
+/// to be waited for.
+#[test]
+fn a_no_wait_write_larger_than_the_pipe_takes_what_fits_and_no_more() {
+    use super::syscalls::{EAGAIN, Outcome, Process, RWF_NOWAIT};
+    use crate::mmu::{Memory, Permission};
+    const PIPE2: u64 = 59;
+    const PWRITEV2: u64 = 287;
+    let mut mem = Memory::new();
+    mem.map_range(0x1000, 0x40000, Permission::READ_WRITE);
+    let mut out = Capture::default();
+    let mut p = Process::new(0x10_0000);
+    assert_eq!(
+        p.dispatch(PIPE2, [0x1000, 0, 0, 0, 0, 0], &mut mem, &mut out),
+        Outcome::Return(0)
+    );
+    let writer = u64::from(mem.read_u32(0x1004).unwrap());
+    mem.write_u64(0x1100, 0x2000).unwrap();
+    mem.write_u64(0x1108, 200_000).unwrap();
+    let args = [writer, 0x1100, 1, u64::MAX, u64::MAX, u64::from(RWF_NOWAIT)];
+    assert_eq!(p.dispatch(PWRITEV2, args, &mut mem, &mut out), Outcome::Return(65536));
+    assert_eq!(p.dispatch(PWRITEV2, args, &mut mem, &mut out), Outcome::Return(-EAGAIN));
+}
+
+const PIPEBIG: &[u8] = include_bytes!("../../tests/linux-elf/bin/pipebig.elf");
+
+/// `pipebig.c`: one blocking `write` or `writev` of more than a pipe or stream socket holds waits until all of it is
+/// in, and returns short only when a signal or the last reader closing ends it. `pipebig.expected` is what this same
+/// ELF prints under `qemu-aarch64` 8.2.2.
+#[test]
+fn a_blocking_write_larger_than_the_pipe_writes_all_of_it_as_on_linux_on_every_tier() {
+    let want = normalize_newlines(include_str!("../../tests/linux-elf/pipebig.expected"));
+    for tier in TIERS {
+        let (r, out) = go(PIPEBIG, &["pipebig"], tier);
+        assert_eq!(out, want, "{tier:?}: {r:?}");
+        assert_eq!(r.stop, Stop::Exited(0), "{tier:?}: {r:?}");
+    }
+}
+
+const SLEEPSIDE: &[u8] = include_bytes!("../../tests/linux-elf/bin/sleepside.elf");
+
+/// `sleepside.c`: the sleeps of different processes run side by side, the shorter one ends first, an alarm cuts a wait
+/// for a sleeping child, a signal wakes a sleeper and a finished sleep gets the CPU from a process that only computes,
+/// which gets it back. A sleep also lasts its time when the other process ends during it, when two threads sleep, and
+/// when it is absolute. `sleepside.expected` is what this same ELF prints under `qemu-aarch64` 8.2.2.
+#[test]
+fn processes_sleep_side_by_side_as_on_linux_on_every_tier() {
+    let want = normalize_newlines(include_str!("../../tests/linux-elf/sleepside.expected"));
+    for tier in TIERS {
+        for deterministic in [false, true] {
+            let mut cap = Capture::default();
+            let opts = Options {
+                tier,
+                deterministic,
+                ..Options::default()
+            };
+            let r = run(SLEEPSIDE, &["sleepside".to_string()], &opts, &mut cap, &mut |_| {});
+            let out = String::from_utf8_lossy(&cap.out);
+            assert_eq!(out, want, "{tier:?} deterministic={deterministic}: {r:?}");
+            assert_eq!(r.stop, Stop::Exited(0), "{tier:?} deterministic={deterministic}: {r:?}");
+        }
+    }
+}
+
+const POLLTIMEOUT: &[u8] = include_bytes!("../../tests/linux-elf/bin/polltimeout.elf");
+
+/// `polltimeout.c`: `ppoll` with a timeout on pipes, sockets and no descriptor, ended by another process, a thread or
+/// an alarm. `polltimeout.expected` is what this same ELF prints under `qemu-aarch64` 8.2.2.
+#[test]
+fn a_poll_waits_on_sockets_and_for_its_timeout_as_on_linux_on_every_tier() {
+    let want = normalize_newlines(include_str!("../../tests/linux-elf/polltimeout.expected"));
+    for tier in TIERS {
+        for deterministic in [false, true] {
+            let mut cap = Capture::default();
+            let opts = Options {
+                tier,
+                deterministic,
+                ..Options::default()
+            };
+            let r = run(POLLTIMEOUT, &["polltimeout".to_string()], &opts, &mut cap, &mut |_| {});
+            let out = String::from_utf8_lossy(&cap.out);
+            assert_eq!(out, want, "{tier:?} deterministic={deterministic}: {r:?}");
+            assert_eq!(r.stop, Stop::Exited(0), "{tier:?} deterministic={deterministic}: {r:?}");
+        }
+    }
+}
+
+const TIMEDWAITS: &[u8] = include_bytes!("../../tests/linux-elf/bin/timedwaits.elf");
+
+/// `timedwaits.c`: a futex, `ppoll`, `pselect6` or `epoll_pwait` wait with a time limit ends on time though another
+/// thread of the process only computes. `timedwaits.expected` is what this same ELF prints under `qemu-aarch64` 8.2.2.
+#[test]
+fn a_timed_wait_ends_while_another_thread_computes_on_every_tier() {
+    let want = normalize_newlines(include_str!("../../tests/linux-elf/timedwaits.expected"));
+    for tier in TIERS {
+        for deterministic in [false, true] {
+            let mut cap = Capture::default();
+            // a wait that never ends uses up the budget and fails the test instead of hanging it
+            let opts = Options {
+                tier,
+                deterministic,
+                max_instructions: 500_000_000,
+                ..Options::default()
+            };
+            let r = run(TIMEDWAITS, &["timedwaits".to_string()], &opts, &mut cap, &mut |_| {});
+            let out = String::from_utf8_lossy(&cap.out);
+            assert_eq!(out, want, "{tier:?} deterministic={deterministic}: {r:?}");
+            assert_eq!(r.stop, Stop::Exited(0), "{tier:?} deterministic={deterministic}: {r:?}");
+        }
+    }
+}
+
+const THREADSLEEP: &[u8] = include_bytes!("../../tests/linux-elf/bin/threadsleep.elf");
+
+/// `threadsleep.c`: while a thread sleeps the others of its process run, a time limit of theirs runs out, and sleeps
+/// of several threads run side by side. `threadsleep.expected` is what this same ELF prints under `qemu-aarch64` 8.2.2.
+#[test]
+fn a_sleeping_thread_lets_the_others_run_on_every_tier() {
+    let want = normalize_newlines(include_str!("../../tests/linux-elf/threadsleep.expected"));
+    for tier in TIERS {
+        for deterministic in [false, true] {
+            let mut cap = Capture::default();
+            let opts = Options {
+                tier,
+                deterministic,
+                max_instructions: 1_000_000_000,
+                ..Options::default()
+            };
+            let r = run(THREADSLEEP, &["threadsleep".to_string()], &opts, &mut cap, &mut |_| {});
+            let out = String::from_utf8_lossy(&cap.out);
+            assert_eq!(out, want, "{tier:?} deterministic={deterministic}: {r:?}");
+            assert_eq!(r.stop, Stop::Exited(0), "{tier:?} deterministic={deterministic}: {r:?}");
+        }
+    }
+}
+
+const BUSYCHILD: &[u8] = include_bytes!("../../tests/linux-elf/bin/busychild.elf");
+
+/// `busychild.c`: a child that only computes gives its parent the CPU back after a `wait4` with `WNOHANG`, a
+/// `sched_yield`, a `kill(pid, 0)` and a pipe write that wakes the parent. `busychild.expected` is what this same ELF
+/// prints under `qemu-aarch64` 8.2.2.
+#[test]
+fn a_computing_process_does_not_keep_the_cpu_on_every_tier() {
+    let want = normalize_newlines(include_str!("../../tests/linux-elf/busychild.expected"));
+    for tier in TIERS {
+        for deterministic in [false, true] {
+            let mut cap = Capture::default();
+            // a parent that never runs again uses up the budget and fails the test instead of hanging it
+            let opts = Options {
+                tier,
+                deterministic,
+                max_instructions: 200_000_000,
+                ..Options::default()
+            };
+            let r = run(BUSYCHILD, &["busychild".to_string()], &opts, &mut cap, &mut |_| {});
+            let out = String::from_utf8_lossy(&cap.out);
+            assert_eq!(out, want, "{tier:?} deterministic={deterministic}: {r:?}");
+            assert_eq!(r.stop, Stop::Exited(0), "{tier:?} deterministic={deterministic}: {r:?}");
+        }
     }
 }
 
@@ -1982,10 +2234,11 @@ fn a_signalfd_read_checks_the_buffer_address_before_anything_else() {
 
 /// Where Linux would wait for a signalfd, `ppoll` stops the run: with a timeout other than zero, with an interval timer
 /// armed, beside another kind of descriptor and through an epoll instance that watches it. With none of those it asks
-/// the runner to make the thread wait. A `ppoll` of a pipe waits when it has no timeout and no interval timer is armed,
-/// and answers at once otherwise.
+/// the runner to make the thread wait. A `ppoll` of a pipe, a socket or only negative descriptors waits too, with no
+/// timeout or one other than zero, beside an interval timer or not; of standard input, an epoll instance or a timer it
+/// answers at once.
 #[test]
-fn a_ppoll_waits_only_without_a_timeout_and_for_what_can_end_the_wait() {
+fn a_ppoll_waits_only_for_what_can_end_the_wait() {
     use super::syscalls::{EAGAIN, Outcome};
     let stop = Outcome::Unimplemented("ppoll that would wait for a signalfd".into());
     let wait = Outcome::Return(-EAGAIN);
@@ -2002,11 +2255,12 @@ fn a_ppoll_waits_only_without_a_timeout_and_for_what_can_end_the_wait() {
     assert_eq!(p.ppoll(ep, 1, None), stop, "through an epoll instance");
     assert_eq!(p.call(59, [SignalFdProc::BUF, 0, 0, 0, 0, 0]), 0); // pipe2
     let pipe = i64::from(p.mem.read_u64(SignalFdProc::BUF).unwrap() as u32);
-    assert_eq!(p.ppoll(pipe, 1, Some((2, 0))), Outcome::Return(0), "a timed poll");
+    assert_eq!(p.ppoll(pipe, 1, Some((0, 0))), Outcome::Return(0), "a zero timeout");
+    assert_eq!(p.ppoll(pipe, 1, Some((2, 0))), wait, "with a timeout it waits");
     assert_eq!(p.ppoll(pipe, 1, None), wait, "with no timeout it waits");
     assert_eq!(p.call(199, [1, 1, 0, SignalFdProc::BUF, 0, 0]), 0); // socketpair
     let socket = i64::from(p.mem.read_u64(SignalFdProc::BUF).unwrap() as u32);
-    assert_eq!(p.ppoll(socket, 1, None), Outcome::Return(0), "a socket");
+    assert_eq!(p.ppoll(socket, 1, None), wait, "a socket");
     // these depend on the clock or on what is not modelled, so they answer at once
     assert_eq!(p.ppoll(0, 4, None), Outcome::Return(0), "standard input, for writing");
     let of_pipe = p.epoll_on(pipe);
@@ -2026,18 +2280,10 @@ fn a_ppoll_waits_only_without_a_timeout_and_for_what_can_end_the_wait() {
     }
     assert_eq!(p.call(103, [0, SignalFdProc::BUF, 0, 0, 0, 0]), 0); // setitimer: ten seconds from now
     assert_eq!(p.ppoll(fd, 1, None), stop, "an interval timer");
-    assert_eq!(
-        p.ppoll(pipe, 1, None),
-        Outcome::Return(0),
-        "a pipe beside an interval timer"
-    );
+    assert_eq!(p.ppoll(pipe, 1, None), wait, "a pipe beside an interval timer");
     p.mem.write_u64(SignalFdProc::BUF + 16, 0).unwrap();
     assert_eq!(p.call(103, [0, SignalFdProc::BUF, 0, 0, 0, 0]), 0);
-    assert_eq!(
-        p.ppoll(-1, 1, None),
-        Outcome::Return(0),
-        "a negative descriptor is skipped"
-    );
+    assert_eq!(p.ppoll(-1, 1, None), wait, "a negative descriptor is skipped");
     for events in [1, 0, 0x40] {
         assert_eq!(p.ppoll(fd, events, None), wait, "events {events:#x}"); // POLLIN, none, POLLRDNORM
     }
@@ -14210,6 +14456,20 @@ fn process_and_scheduler_queries_match_linux_on_every_tier() {
             normalize_newlines(expected),
             "{tier:?} results differ from real Linux"
         );
+    }
+}
+
+/// `procsched.c`: `sched_setscheduler`, `sched_setparam`, `setreuid` and `setregid` for an unprivileged process,
+/// and queries naming the caller by its own pid, thread id or process group, also in a forked child.
+/// `procsched.expected` is what this same ELF prints under `qemu-aarch64` 8.2.2 as uid and gid 1000.
+#[test]
+fn scheduler_and_identity_calls_answer_as_on_linux_on_every_tier() {
+    let elf = include_bytes!("../../tests/linux-elf/bin/procsched.elf");
+    let want = normalize_newlines(include_str!("../../tests/linux-elf/procsched.expected"));
+    for tier in TIERS {
+        let (r, out) = go(elf, &["procsched"], tier);
+        assert_eq!(out, want, "{tier:?}: {r:?}");
+        assert_eq!(r.stop, Stop::Exited(0), "{tier:?}: {r:?}");
     }
 }
 
