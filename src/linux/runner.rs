@@ -2,14 +2,14 @@
 
 use super::elf::{self, ElfError};
 use super::layout::Layout;
-use super::signals::{CLD_EXITED, CLD_KILLED, SIGCHLD, SyncFault};
+use super::signals::{CLD_CONTINUED, CLD_EXITED, CLD_KILLED, CLD_STOPPED, JobEvent, SIGCHLD, SyncFault};
 use super::syscalls::{
     E2BIG, EAGAIN, EFAULT, EINVAL, ENOENT, ENOEXEC, ESRCH, ExecSpec, ForkSpec, LOCK_NB, MSG_DONTWAIT, Outcome, Output,
     PIDFD_NONBLOCK, Process, RWF_NOWAIT, SYS_CLOCK_NANOSLEEP, SYS_EPOLL_PWAIT, SYS_FLOCK, SYS_NANOSLEEP, SYS_PPOLL,
     SYS_PREADV2, SYS_PSELECT6, SYS_PWRITEV2, SYS_READ, SYS_READV, SYS_RT_SIGSUSPEND, SYS_RT_SIGTIMEDWAIT,
     SYS_SCHED_YIELD, SYS_WAIT4, SYS_WAITID, SYS_WRITE, SYS_WRITEV, WNOHANG,
 };
-use super::threads::{Step, Threads};
+use super::threads::{SYS_FUTEX, SYS_GET_ROBUST_LIST, Step, Threads, put_robust_list};
 use crate::cpu::tier2_jit::BlockExit;
 use crate::cpu::{Cpu, CpuEngine, CpuError, CpuRegisters, CpuTier, StepResult};
 use crate::gdb::{Debugger, Target};
@@ -271,6 +271,18 @@ pub(super) enum SvcAction {
         sig: u64,
         info: Option<[u8; 48]>,
     },
+    /// A PI futex word names thread `tid`, which this process does not have: the runner looks for it.
+    PiOwnerElsewhere {
+        pc: u64,
+        tid: u32,
+        try_only: bool,
+    },
+    /// `get_robust_list` of a thread outside this process: the runner looks the thread up in the task table.
+    RobustList {
+        tid: u32,
+        head_ptr: u64,
+        len_ptr: u64,
+    },
     /// `pidfd_open` for a target PID: the runner validates the PID exists and allocates a pidfd
     /// in the calling process's descriptor table.
     PidFdOpen {
@@ -368,6 +380,7 @@ pub(super) fn handle_svc(
                 log(&format!("syscall {nr} {args:#x?} -> {step:?}"));
             }
             return match step {
+                Step::PiOwnerElsewhere { tid, try_only } => SvcAction::PiOwnerElsewhere { pc, tid, try_only },
                 Step::Return(v) => {
                     if nr == 220 && v > 0 {
                         proc.register_thread(v as u32);
@@ -399,6 +412,14 @@ pub(super) fn handle_svc(
     }
     proc.cur_sp = cpu.regs.sp;
     proc.wait_expired = threads.take_expired();
+    if nr == SYS_GET_ROBUST_LIST {
+        // `Threads` answered for this process's own threads: another process is in the task table
+        return SvcAction::RobustList {
+            tid: args[0] as u32,
+            head_ptr: args[1],
+            len_ptr: args[2],
+        };
+    }
     let outcome = match guarded(|| proc.dispatch(nr, args, mmu, out)) {
         Ok(o) => o,
         Err(why) => return SvcAction::Stop(SvcStop::Panic { nr, why }),
@@ -838,6 +859,23 @@ struct Task {
     threads: Threads,
 }
 
+impl Task {
+    /// Whether the scheduler may give it the CPU: a stopped process runs nothing.
+    fn can_run(&self) -> bool {
+        !self.proc.stopped && self.threads.has_runnable()
+    }
+
+    /// What the kernel does with robust futexes when a process exits, is killed or execs: every thread's list is
+    /// walked. The writes also go to the file behind a shared mapping, which no later system call would do.
+    fn release_robust_lists(&mut self) {
+        let mmu = &mut self.mmu.borrow_mut();
+        // an error here (the file changed size) is one the last system call has already reported
+        let _ = self.proc.sync_shared(mmu);
+        self.threads.release_robust_lists(mmu);
+        let _ = self.proc.sync_shared(mmu);
+    }
+}
+
 /// Maximum live guest processes (including the main process) allowed at once. A fork past this
 /// cap fails with `EAGAIN`, matching Linux `RLIMIT_NPROC` and keeping a fork bomb from exhausting
 /// host memory (in the spirit of `MAX_LIVE_THREADS`).
@@ -885,7 +923,7 @@ impl TaskTable {
         self.tasks
             .iter()
             .enumerate()
-            .any(|(i, t)| i != self.current && t.threads.has_runnable())
+            .any(|(i, t)| i != self.current && t.can_run())
     }
 
     /// Interleaves every task's threads from `seed` (the tasks created later included).
@@ -979,7 +1017,7 @@ impl TaskTable {
         let n = self.tasks.len();
         for k in 0..n {
             let i = (self.current + k) % n;
-            if self.tasks[i].threads.expire_timed_waits() {
+            if !self.tasks[i].proc.stopped && self.tasks[i].threads.expire_timed_waits() {
                 self.current = i;
                 self.tasks[i].threads.enter_first_runnable(cpu);
                 return true;
@@ -987,6 +1025,7 @@ impl TaskTable {
         }
         let soonest = (0..n)
             .map(|k| (self.current + k) % n)
+            .filter(|&i| !self.tasks[i].proc.stopped)
             .filter_map(|i| Some((self.tasks[i].proc.first_wait_that_time_ends()?, i)))
             .min_by_key(|&((wait, _), _)| wait);
         let Some(((wait, tid), i)) = soonest else {
@@ -1010,13 +1049,50 @@ impl TaskTable {
         let n = self.tasks.len();
         for k in 0..n {
             let i = (start + k) % n;
-            if self.tasks[i].threads.has_runnable() {
+            if self.tasks[i].can_run() {
                 self.current = i;
                 self.tasks[i].threads.enter_first_runnable(cpu);
                 return true;
             }
         }
         false
+    }
+
+    /// Tells each parent of a process that stopped or was continued since the last look, as Linux's
+    /// `do_notify_parent_cldstop` does: its waits can report the change, and it gets `SIGCHLD` unless it ignores
+    /// that signal or set `SA_NOCLDSTOP`. The main process has no parent to tell.
+    fn report_job_events(&mut self) {
+        for i in 0..self.tasks.len() {
+            let Some(event) = self.tasks[i].proc.job_event.take() else {
+                continue;
+            };
+            let (pid, ppid) = (self.tasks[i].proc.pid, self.tasks[i].proc.ppid);
+            let Some(parent) = self.tasks.iter_mut().find(|t| t.proc.pid == ppid) else {
+                continue;
+            };
+            parent.proc.record_child_job(pid, event);
+            if parent.proc.wants_child_stop_signal() {
+                let (code, status) = match event {
+                    JobEvent::Stopped(sig) => (CLD_STOPPED, sig as i32),
+                    JobEvent::Continued => (CLD_CONTINUED, 18),
+                };
+                parent.proc.queue_child_exit_signal(SIGCHLD, pid, status, code);
+                // it may make a signalfd readable for a `select` or `epoll` wait
+                if parent.proc.has_signalfds() {
+                    parent.threads.io_changed();
+                }
+            }
+            parent.threads.wake_child_waiters();
+        }
+    }
+
+    /// What a deadlock report adds when some process is stopped.
+    fn stopped_note(&self) -> &'static str {
+        if self.tasks.iter().any(|t| t.proc.stopped) {
+            "; a stopped process gets no SIGCONT from anything left in the run"
+        } else {
+            ""
+        }
     }
 
     /// Records the current task's exit in its parent and removes it: a normal exit's raw Linux
@@ -1054,6 +1130,7 @@ impl TaskTable {
     /// fork/wait loop does not keep every dead child's memory. A `CLONE_VFORK` parent sleeping on
     /// this child wakes too, exec or not, as on Linux. Returns the exiting task's pid.
     fn remove_task(&mut self, index: usize, kind: ExitKind) -> u32 {
+        self.tasks[index].release_robust_lists();
         self.tasks[index].proc.close_all_fds();
         let task = &self.tasks[index];
         let (pid, ppid) = (task.proc.pid, task.proc.ppid);
@@ -1116,15 +1193,26 @@ impl TaskTable {
             parent.threads.wake_vfork_waiters(pid);
         }
         self.tasks.remove(index);
-        if self.current >= self.tasks.len() {
-            self.current = 0;
-        } else if self.current > index {
+        // the running task may sit after the removed one (a `kill`): it moves down with the table
+        if self.current > index {
             self.current -= 1;
+        } else if self.current >= self.tasks.len() {
+            self.current = 0;
         }
         // the exiting task's descriptors just closed, which may have brought a pipe or socket in
         // another task to EOF (or its last reader away): let every blocked reader retry
         self.wake_io_waiters();
         pid
+    }
+
+    /// `get_robust_list` of a thread outside the caller's process (so never 0): the head it registered, 0 for a
+    /// zombie, and `ESRCH` for no such thread. A process id names that process before a later thread elsewhere.
+    fn robust_list_of(&self, tid: u32) -> Result<u64, i64> {
+        self.task_index(tid)
+            .and_then(|i| self.tasks[i].threads.robust_list_of(tid))
+            .or_else(|| self.tasks.iter().find_map(|t| t.threads.robust_list_of(tid)))
+            .or_else(|| self.tasks.iter().any(|t| t.proc.is_zombie_child(tid)).then_some(0))
+            .ok_or(-ESRCH)
     }
 
     /// The index of the live task with this pid, if any.
@@ -1169,13 +1257,6 @@ impl TaskTable {
                     self.remove_task(index, ExitKind::Signal(sig));
                     KillResolution::Returned(0)
                 }
-            }
-            Some(Outcome::Unimplemented(_)) => {
-                // stop signals (SIGSTOP and friends) aimed at another process: no job control, the
-                // run stops as the self path does, naming the cross-process case
-                KillResolution::Stop(format!(
-                    "default stop action of signal {sig} (kill of another guest process)"
-                ))
             }
             Some(other) => KillResolution::Panic(format!("unexpected signal outcome {other:?}")),
         }
@@ -1236,9 +1317,6 @@ enum KillResolution {
     /// The target was the main process and died of the signal: the run ends with this shell
     /// status (`128 + signal`).
     MainDied(i32),
-    /// The target's default stop action: no job control, the run stops unimplemented with this
-    /// diagnosis.
-    Stop(String),
     /// An outcome the signal layer should never produce.
     Panic(String),
 }
@@ -1369,6 +1447,8 @@ fn exec_task(
     )
     .map_err(|e| exec_errno(&e))?;
     let brk_start = loaded.image.brk_start;
+    // the old image ends here: a `CLONE_VM` parent sees what its robust locks are left as
+    task.release_robust_lists();
     task.mmu = MmuHandle::new(loaded.mmu);
     task.proc.exec_reset(brk_start, &spec.path, &spec.image, loaded.auxv);
     task.threads.exec_reset();
@@ -1467,6 +1547,21 @@ fn run_traced(
     };
     // Every stop breaks out with its report, so the engine counters are read in one place.
     let mut report = loop {
+        tasks.report_job_events();
+        // a stopped process runs nothing until another one sends it SIGCONT
+        if tasks.current().proc.stopped {
+            if tasks.switch_to_runnable(&mut cpu) || tasks.expire_and_enter(&mut cpu) {
+                continue;
+            }
+            break fail(
+                format!("deadlock: no process can run{}", tasks.stopped_note()),
+                EXIT_BUDGET,
+                StopDetail::at("budget_exhausted", &cpu, cpu.regs.pc),
+                engine_name,
+                insns,
+                syscalls,
+            );
+        }
         // the main process's exit ends the run; a forked child's does not
         let is_main = tasks.current == 0;
         // The engines cache decoded and compiled code by pc alone, but each task has its own address
@@ -1574,6 +1669,10 @@ fn run_traced(
                     );
                 }
             }
+        }
+        // delivering a signal may have stopped the process
+        if task.proc.stopped {
+            continue;
         }
         let slice = task.threads.slice(opts.max_instructions - insns);
         let slice = match recorder.as_ref().and_then(|r| r.skip_remaining()) {
@@ -1739,6 +1838,10 @@ fn run_traced(
                         }
                     }
                     SvcAction::Blocked { pc, why } => {
+                        // a call that stopped the process too: the top of the loop takes it from here
+                        if tasks.current().proc.stopped {
+                            continue;
+                        }
                         if tasks.switch_to_runnable(&mut cpu) {
                             continue;
                         }
@@ -1747,6 +1850,7 @@ fn run_traced(
                             continue;
                         }
                         // nothing else can run: same deadlock stop as before fork existed
+                        let why = format!("{why}{}", tasks.stopped_note());
                         break svc_stop_report(
                             SvcStop::Budget { pc, why },
                             Some(&cpu),
@@ -1790,16 +1894,6 @@ fn run_traced(
                                     syscalls,
                                 );
                             }
-                            KillResolution::Stop(why) => {
-                                break fail(
-                                    why,
-                                    EXIT_UNIMPLEMENTED_SYSCALL,
-                                    StopDetail::at("unhandled_svc", &cpu, svc_pc),
-                                    engine_name,
-                                    insns,
-                                    syscalls,
-                                );
-                            }
                             KillResolution::Panic(why) => {
                                 break svc_stop_report(
                                     SvcStop::Panic {
@@ -1814,6 +1908,24 @@ fn run_traced(
                                 );
                             }
                         }
+                    }
+                    SvcAction::PiOwnerElsewhere { pc, tid, try_only } => {
+                        let alive = tasks.tasks.iter().any(|t| t.threads.is_live(u64::from(tid)));
+                        if alive && !try_only {
+                            let why = "a PI futex held by a thread of another guest process".into();
+                            let stop = SvcStop::Unimplemented { pc, nr: SYS_FUTEX, why };
+                            break svc_stop_report(stop, Some(&cpu), None, engine_name, insns, syscalls);
+                        }
+                        cpu.regs.write_x(0, -(if alive { EAGAIN } else { ESRCH }) as u64);
+                        continue;
+                    }
+                    SvcAction::RobustList { tid, head_ptr, len_ptr } => {
+                        let ret = match tasks.robust_list_of(tid) {
+                            Ok(head) => put_robust_list(head, head_ptr, len_ptr, &mut tasks.current().mmu.borrow_mut()),
+                            Err(e) => e,
+                        };
+                        cpu.regs.write_x(0, ret as u64);
+                        continue;
                     }
                     SvcAction::PidFdOpen { pid, flags } => {
                         // pidfd_open: validate the PID exists in the task table and allocate a pidfd
@@ -2910,6 +3022,24 @@ mod fork_tests {
         assert_eq!(tasks.tasks.len(), MAX_LIVE_TASKS);
     }
 
+    /// The last process of the table kills an earlier one (`busybox timeout`'s watcher does): it stays the running
+    /// process. It used to become the first one, whose memory the killer's registers then ran on.
+    #[test]
+    fn killing_an_earlier_process_leaves_the_killer_running() {
+        let mut cpu = Cpu::new();
+        let mut tasks = TaskTable::new(Task {
+            mmu: MmuHandle::new(Memory::new()),
+            proc: Process::new(0x10_000),
+            threads: Threads::new(1),
+        });
+        for expected_pid in [2, 3] {
+            assert_eq!(tasks.fork_current(&mut cpu, plain_fork_spec()), Ok(expected_pid));
+        }
+        tasks.current = 2;
+        assert!(matches!(tasks.resolve_kill(2, 9, None), KillResolution::Returned(0)));
+        assert_eq!(tasks.current().proc.pid, 3);
+    }
+
     fn plain_fork_spec() -> ForkSpec {
         ForkSpec {
             flags: 0x11,
@@ -3445,16 +3575,38 @@ mod kill_tests {
         assert_eq!(tasks.resolve_kill(1, 15, None), KillResolution::MainDied(128 + 15));
     }
 
-    /// A stop signal aimed at another process keeps the unimplemented stop-action answer, now
-    /// naming the cross-process case; no job control in this slice.
+    /// A stop signal aimed at another process stops it: the scheduler passes it over until `SIGCONT`, and its parent
+    /// can wait for both changes.
     #[test]
-    fn kill_stop_signal_at_another_process_names_the_cross_process_case() {
+    fn a_stopped_process_is_passed_over_until_it_is_continued() {
+        let (mut tasks, mut cpu) = parent_and_child();
+        assert_eq!(tasks.resolve_kill(2, 19, None), KillResolution::Returned(0));
+        assert_eq!(tasks.tasks.len(), 2, "a stopped process stays");
+        tasks.report_job_events();
+        assert!(!tasks.other_task_runnable(), "the child does not run");
+        assert!(tasks.switch_to_runnable(&mut cpu));
+        assert_eq!(tasks.current, 0, "the parent is the only one to enter");
+
+        assert_eq!(tasks.resolve_kill(2, 18, None), KillResolution::Returned(0));
+        assert!(tasks.other_task_runnable(), "SIGCONT lets the child run again");
+
+        assert_eq!(tasks.resolve_kill(2, 19, None), KillResolution::Returned(0));
+        assert_eq!(tasks.resolve_kill(2, 15, None), KillResolution::Returned(0));
+        assert_eq!(tasks.tasks.len(), 2, "SIGTERM stays pending while the child is stopped");
+        assert_eq!(tasks.resolve_kill(2, 18, None), KillResolution::Returned(0));
+        assert_eq!(tasks.tasks.len(), 1, "once continued, the child takes its SIGTERM");
+        assert_eq!(reap(&mut tasks, 2), 15);
+    }
+
+    /// `SIGKILL` needs no `SIGCONT`.
+    #[test]
+    fn sigkill_ends_a_stopped_process() {
         let (mut tasks, _cpu) = parent_and_child();
-        let KillResolution::Stop(why) = tasks.resolve_kill(2, 19, None) else {
-            panic!("expected a stop resolution")
-        };
-        assert!(why.contains("kill of another guest process"), "{why}");
-        assert_eq!(tasks.tasks.len(), 2, "the run stops; nothing is reaped");
+        assert_eq!(tasks.resolve_kill(2, 19, None), KillResolution::Returned(0));
+        tasks.report_job_events();
+        assert_eq!(tasks.resolve_kill(2, 9, None), KillResolution::Returned(0));
+        assert_eq!(tasks.tasks.len(), 1);
+        assert_eq!(reap(&mut tasks, 2), 9);
     }
 
     /// `rt_sigqueueinfo` at another process carries the guest's `siginfo` to the target.

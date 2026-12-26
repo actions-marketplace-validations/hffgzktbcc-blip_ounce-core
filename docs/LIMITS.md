@@ -396,6 +396,8 @@ These were last fully checked against the source at `main` (`6085cad`, 17 Dec 20
 
 - `--deterministic` starts `CLOCK_REALTIME` at `1700000000.000000000` and the monotonic-family clocks at `0.001000000`
   on their first successful read; each later successful wall/monotonic read advances 1 ms.
+- `CLOCK_REALTIME_COARSE` and `CLOCK_MONOTONIC_COARSE` read the same time as the fine clocks, so they do not lag by up
+  to a tick as on Linux; `clock_getres` answers 4 ms for them (`coarse.elf`).
 - `CLOCK_PROCESS_CPUTIME_ID` and `CLOCK_THREAD_CPUTIME_ID` are available as Linux specifies in
   [`clock_gettime(2)`](https://man7.org/linux/man-pages/man2/clock_gettime.2.html); this runner reports
   retired-instruction-derived CPU time in deterministic mode, at one nanosecond per instruction.
@@ -404,8 +406,8 @@ These were last fully checked against the source at `main` (`6085cad`, 17 Dec 20
 ### Threads are scheduled, not parallel.
 
 - Guest threads run on one host thread, one at a time: `clone` with `pthread_create`'s flags, `futex` (`WAIT`, `WAKE`,
-  the `BITSET` forms, `REQUEUE`, `CMP_REQUEUE`, `WAKE_OP`), `CLONE_CHILD_CLEARTID` joins, per-thread `TPIDR_EL0`, `gettid`
-  and `prctl(PR_SET_NAME)`.
+  the `BITSET` forms, `REQUEUE`, `CMP_REQUEUE`, `WAKE_OP`, the PI locks), `CLONE_CHILD_CLEARTID` joins, per-thread
+  `TPIDR_EL0`, `gettid` and `prctl(PR_SET_NAME)`.
 - A thread runs until it blocks, yields, sleeps while another can run, exits, or has run 20,000 instructions without a
   system call, so the schedule is the same on every run. An `rt_sigtimedwait` or signalfd `read` that returns `EAGAIN`
   also gives the next thread a turn, so that a polling loop lets the sender run.
@@ -419,7 +421,9 @@ These were last fully checked against the source at `main` (`6085cad`, 17 Dec 20
   behaviours permitted on real Arm hardware.
 - The engines agree on the output of any program without data races, but they switch threads at different instructions,
   so instruction counts differ.
-- Futex waiters are matched by address alone (private and shared futexes are one key space, which Linux keeps apart).
+- A futex is its address together with `FUTEX_PRIVATE_FLAG`, as on Linux: private and shared waiters on one word are
+  woken apart, and the kernel's own wakes (`CLONE_CHILD_CLEARTID`, the robust list) are shared ones (`futexkeys.elf`).
+  A shared futex does not reach another process.
 - When no guest task can run (every thread of every forked process waits), timed waits expire at once; with none timed
   the run stops as a deadlock (`budget_exhausted`, status 73, diagnosis `deadlock: ...`). Timeouts that are pending
   together run out in thread order, not in the order of their deadlines, and each then takes its full time.
@@ -429,10 +433,23 @@ These were last fully checked against the source at `main` (`6085cad`, 17 Dec 20
 - At most 4,096 threads, the main thread included, are alive at once; `clone` beyond that fails with `EAGAIN`, as at a
   Linux thread limit.
 - Thread ids are never reused, so once they run out at `u32::MAX` a further `clone` also fails with `EAGAIN`.
-- Not supported: `clone3` (ENOSYS; glibc falls back to `clone`), PI futexes, robust-futex recovery
-  (`set_robust_list` returns 0, or EINVAL for a size other than 24, but the list is never walked at thread exit, so no
-  mutex is marked `FUTEX_OWNER_DIED`), and restartable sequences (`rseq` returns ENOSYS, as on a kernel built without
-  `CONFIG_RSEQ`; no registration is kept and no `cpu_id` is written).
+- Robust futex lists work as on Linux (`tests/linux-elf/src/robust.c`): `set_robust_list` keeps a head for each
+  thread, `get_robust_list` reads it, and when a thread exits, or its process exits, is killed or execs, every listed
+  futex the thread still owns is marked `FUTEX_OWNER_DIED` and one waiter is woken. A process shares no anonymous
+  `MAP_SHARED` memory with a forked child, and a futex wake reaches only the waking process's own threads, so robust
+  mutexes shared between processes work only where the owner has ended before another process locks: in a shared file
+  mapping or under `CLONE_VM`. Across processes, thread ids are not unique (a forked child's second thread can have
+  another process's pid). Checked with glibc 2.39's `tst-robust1` to `tst-robust11`; `qemu-aarch64` answers
+  `set_robust_list` with `ENOSYS`, so the reference was real `x86_64` Linux 6.18.
+- PI futexes (`FUTEX_LOCK_PI`, `LOCK_PI2`, `TRYLOCK_PI`, `UNLOCK_PI`) behave and fail as on Linux between the threads
+  of one process (`tests/linux-elf/src/pifutex.c`). There are no thread priorities, so nothing is inherited: the lock
+  goes to the longest waiter. A lock whose owner is a thread of another live process stops the run as unimplemented
+  (status 70). `FUTEX_WAIT_REQUEUE_PI` and `FUTEX_CMP_REQUEUE_PI` return `ENOSYS`, and a blocked `FUTEX_LOCK_PI` is not
+  interrupted by a signal. Checked with glibc 2.39's `tst-mutexpi*` and `tst-robustpi*`: all `robustpi` tests pass, and
+  the `mutexpi` tests that fail need one of these: a lock shared with a forked child (`4`, `9`), a timeout that moves
+  the clock to its deadline (`5`, `11`), `pthread_cancel` of a blocked thread (`8`), or `CLOCK_REALTIME_COARSE` (`10`).
+- Not supported: `clone3` (ENOSYS; glibc falls back to `clone`), and restartable sequences (`rseq` returns
+  ENOSYS, as on a kernel built without `CONFIG_RSEQ`; no registration is kept and no `cpu_id` is written).
 - Each thread owns its signal mask (inherited on `clone(CLONE_THREAD)`), its `sigaltstack` (starts `SS_DISABLE` on new
   threads, matching Linux 6.18.65), and its `tgkill`/`tkill` queue; raised signals with guest handlers are delivered to
   the targeted thread (or an unblocked thread for process-directed signals) at syscall and slice boundaries on every
@@ -462,7 +479,8 @@ These were last fully checked against the source at `main` (`6085cad`, 17 Dec 20
   run again (`signalfd.elf`). `dup` and forked processes share the mask, and each reader sees its own signals.
 - `ppoll` with nothing ready and no timeout waits when it asks only about pipes and `eventfd`s and no interval
   timer is armed (`tests/linux-elf/src/pollwait.c`), under the call's mask, and a handled signal ends it with `EINTR`.
-  Anything else (a timeout, a socket, a timerfd, an epoll instance, standard input, no descriptor at all) is answered at once,
+  With no descriptor at all (`pause`) it waits the same way (`tests/linux-elf/src/pausewait.c`).
+  Anything else (a timeout, a socket, a timerfd, an epoll instance, standard input, only negative descriptors) is answered at once,
   except signalfds: with no timeout, nothing but signalfds in the array and no interval timer armed it waits for a signal
   (`tests/linux-elf/src/pollsig.c`), and any other one that finds nothing ready, has a timeout other than zero or none at
   all, and asks about a signalfd (for any events) or an epoll instance that watches one stops the run as unimplemented.
@@ -518,10 +536,12 @@ These were last fully checked against the source at `main` (`6085cad`, 17 Dec 20
   pidfd is `ECHILD`), requires one of
   `WEXITED`/`WSTOPPED`/`WCONTINUED` (`EINVAL` otherwise, and for a `P_PID` id of 0 or less or a negative
   `P_PGID`/`P_PIDFD` id, checked before any child lookup), fills Linux's 128-byte `siginfo` (`SIGCHLD`, `CLD_EXITED` with
-  the exit code or `CLD_KILLED`/`CLD_DUMPED` with the signal, decoded from the same raw status, the child's pid, uid 1000
-  and `si_status`) and honours `WNOWAIT` (the child stays waitable) and `WNOHANG` (0 and a zeroed `siginfo` when nothing
-  has exited);
-- only exits are events, so `WSTOPPED`/`WCONTINUED` are accepted but never report.
+  the exit code, `CLD_KILLED`/`CLD_DUMPED` with the signal, `CLD_STOPPED` or `CLD_CONTINUED`, decoded from the same raw
+  status, the child's pid, uid 1000 and `si_status`) and honours `WNOWAIT` (the child stays waitable) and `WNOHANG` (0
+  and a zeroed `siginfo` when there is nothing to report);
+- a child that a stop signal stopped or `SIGCONT` resumed is reported with `WUNTRACED`/`WSTOPPED` and `WCONTINUED`,
+  once per change unless `WNOWAIT`. `waitid` without `WEXITED` is `ECHILD` when only exited children are left, except
+  that with `WNOHANG` it returns 0, where Linux says `ECHILD`;
 - Tasks take turns: when every thread of a task blocks, or a child exits, the next runnable task runs;
 - the main process is init (pid 1) - when any other process exits, its children (running tasks and unreaped exits alike)
   are reparented to the nearest ancestor that called `prctl(PR_SET_CHILD_SUBREAPER, 1)` (`PR_GET_CHILD_SUBREAPER` reads
@@ -552,7 +572,7 @@ These were last fully checked against the source at `main` (`6085cad`, 17 Dec 20
   disposition then in force);
 - `SIG_IGN` or `SA_NOCLDWAIT` also makes the kernel auto-reap the exiting child, so `wait4` blocks while a child still
   runs and then reports `ECHILD` (a zombie the parent already had stays waitable).
-- Limits: a parent blocked in `read` (other than of a signalfd), `write`, `futex`, `pause` or a similar wait is not woken by it,
+- Limits: a parent blocked in `read` (other than of a signalfd), `write`, `futex` or a similar wait is not woken by it,
   as for `SIGALRM` (a waiting `pselect6`, `epoll_pwait` or `ppoll` is);
 - tasks switch when one blocks or exits, and also when a guest polls for another process - a `wait4` or `waitid` with
   `WNOHANG` that found nothing to reap, a `waitid(P_PIDFD)` that returned `EAGAIN`, a `kill(pid, 0)` that found another
@@ -581,7 +601,16 @@ These were last fully checked against the source at `main` (`6085cad`, 17 Dec 20
 - `setpgid` of a child or into another process's group stops the run as unimplemented.
 - Signals do not follow groups: `kill(0)` signals only the caller's own process, every negative pid (`-1` included) is
   `ESRCH`, and `waitid` with `P_PGID` still treats every child as in the caller's group.
-- A stop signal (19–22) aimed at another process stops the run as unimplemented; there is no job control.
+- Job control: the default action of `SIGSTOP`, `SIGTSTP`, `SIGTTIN` and `SIGTTOU` stops a process with all its
+  threads, `SIGCONT` resumes it (blocked, ignored or caught), `SIGKILL` ends it and other signals stay pending while it
+  is stopped. The parent gets `SIGCHLD` (`CLD_STOPPED`, `CLD_CONTINUED`) unless it ignores it or set `SA_NOCLDSTOP`
+  (`tests/linux-elf/src/stopcont.c`). Limits:
+  - nothing outside the run can send `SIGCONT`, so a run in which no process can go on (the first one stopped itself,
+    say) ends as a deadlock (`budget_exhausted`, status 73), where a shell would leave the job stopped;
+  - `epoll_wait` and `rt_sigtimedwait` go on waiting after `SIGCONT`, where Linux ends them with `EINTR`;
+  - `SIGTSTP`, `SIGTTIN` and `SIGTTOU` stop a process even where Linux drops them for an orphaned process group, and
+    no terminal sends them;
+  - there is no `/proc/<pid>/status` to read a child's state from.
 - `tgkill`/`tkill` still reach only the caller's own threads.
 - Pids and thread ids come from separate counters, so in a multi-thread process a forked child's pid can equal one of
   its thread ids, and `kill`/`tkill` aimed at that pid reach the process instead of the child.
@@ -629,8 +658,8 @@ These were last fully checked against the source at `main` (`6085cad`, 17 Dec 20
   (`gettid` is the pid again) and every other thread is terminated, however it was blocked (futex, I/O, a child wait or a
   vfork wait), taking its tid with it; a failed exec leaves every thread running.
 - The terminated threads' `clear_child_tid` words are not zeroed (on Linux that write lands in the old address space
-  exec discards, so it is unobservable in the new image) and robust-futex lists are not walked for them, as they are not
-  walked at thread exit either (see the threads bullet: no mutex is marked `FUTEX_OWNER_DIED`).
+  exec discards, so it is unobservable in the new image); every thread's robust futex list is walked first (see the
+  threads bullet).
 - `--cpu=native` still cannot exec because its address space is one host window.
 - The execute permission bits are checked, as Linux's `do_open_execat` checks `MAY_EXEC` before it reads the image: a
   file, or a `#!` interpreter, without the caller's execute permission is `EACCES`.
@@ -666,11 +695,15 @@ These were last fully checked against the source at `main` (`6085cad`, 17 Dec 20
   only as files are filled); `mkdirat` creates subdirectories inside them and returns `EEXIST`, `ENOENT`, `ENOTDIR` or
   `EROFS` under `--root`), plus `open(dir, O_TMPFILE | O_RDWR)` on `/tmp`, `/var/tmp` or a scratch directory, which gives
   a nameless scratch file (not `/dev`, not a `--root` directory, and it cannot be given a name later), plus `/dev/null`,
-  `/dev/urandom` and `/dev/random` (the same stream as `getrandom`; a `--root` tree with its own `dev/urandom` or
-  `dev/random` is used instead), `/proc/self/auxv`, `/proc/self/stat` (read-only, one Linux-shaped line of 52 fields whose
-  numbers are fixed zeros, not a live reading; no other file under `/proc/self` besides these) and `/proc/self/exe` (also
+  `/dev/zero` (it cannot be mapped), `/dev/urandom` and `/dev/random` (the same stream as `getrandom`; a `--root` tree
+  with its own `dev/zero`, `dev/urandom` or `dev/random` is used instead), `/proc/self/auxv`, `/proc/self/stat` (read-only, one Linux-shaped line of 52 fields whose
+  numbers are fixed zeros, not a live reading; no other file under `/proc/self` besides these and `fd/N`) and `/proc/self/exe` (also
   `/proc/1/exe`: it opens the program image, but its inode number is not that of the program's path, and
   `O_PATH|O_NOFOLLOW` on it fails with `ELOOP`).
+- `/dev/fd/N`, `/proc/self/fd/N`, `/dev/stdin`, `/dev/stdout` and `/dev/stderr` open what descriptor N refers to, so
+  a shell's `<(command)` and `>(command)` work: a pipe gives another end of the same pipe, a file opens anew at offset
+  0, and a socket, eventfd, timerfd, signalfd, epoll or pidfd is `ENXIO`. The three standard streams are shared rather
+  than opened anew. `/dev/fd` itself cannot be listed, and `readlink` does not answer for these links.
 - Other paths fail with `ENOENT` unless `run-elf --root=DIR` is given: then they name files under `DIR`, read-only
   (writes and creates are `EROFS`; `stat` reports the host permission bits, `0444` for files and `0555` for directories on
   a host without them, while `access(X_OK)` on a file is still `EACCES`), resolved as in a chroot: ounce-core walks each
@@ -679,7 +712,7 @@ These were last fully checked against the source at `main` (`6085cad`, 17 Dec 20
   lookup, then `ELOOP`).
 - `newfstatat` with `AT_SYMLINK_NOFOLLOW` reports a link itself, `readlinkat` returns its text and `O_NOFOLLOW` on a
   link is `ELOOP`.
-- `getdents64` also lists `/tmp`, `/var/tmp` and `/dev` (`.`, `..`, `null`, `random`, `urandom`; `/dev` is a read-only
+- `getdents64` also lists `/tmp`, `/var/tmp` and `/dev` (`.`, `..`, `null`, `random`, `shm`, `urandom`, `zero`; `/dev` is a read-only
   directory, and its entries show `d_type` `DT_REG` as in the reference's Docker `/dev`).
 - `lseek` `SEEK_DATA`/`SEEK_HOLE` treat every file as non-sparse: all of `[0, length)` is data and the only hole starts
   at the length, so a file grown by `ftruncate` (or a seek past the end and a write) reports no holes, where Linux reports
@@ -696,9 +729,11 @@ These were last fully checked against the source at `main` (`6085cad`, 17 Dec 20
   (`EROFS` under `--root`, `EOPNOTSUPP` in the scratch area).
 - `dup`, `dup3` and `fcntl(F_DUPFD)` give a new descriptor for the same open file, sharing its offset and status flags,
   with its own close-on-exec flag, as on Linux; descriptors above 1023 are refused.
+- `ioctl` answers `FIONBIO`, `FIOCLEX` and `FIONCLEX` on any open descriptor (`tests/linux-elf/src/fionbio.c`); every
+  other request, terminal queries among them, is `ENOTTY`.
 - `pipe2` creates an in-memory 64 KiB pipe sharing the 256-file / 1024-descriptor scratch limits (`O_CLOEXEC` and
   `O_NONBLOCK` are accepted; `read`/`readv` of an empty pipe while a write end is still open blocks the calling guest
-  thread, or returns `EAGAIN` with `O_NONBLOCK` (set by `pipe2` or `fcntl(F_SETFL)`; `ioctl(FIONBIO)` is `ENOTTY`); a
+  thread, or returns `EAGAIN` with `O_NONBLOCK` (set by `pipe2`, `fcntl(F_SETFL)` or `ioctl(FIONBIO)`); a
   write with no room waits or returns `EAGAIN` the same way, and one of up to 4096 bytes goes in whole or not at all; a
   blocking write waits until all of it fits, and one over 64 KiB returns a short count, where Linux waits until all of it
   is in; a run in which every
@@ -708,6 +743,7 @@ These were last fully checked against the source at `main` (`6085cad`, 17 Dec 20
   stream buffers 64 KiB each way.
 - `AF_INET` and `AF_INET6` answer as Linux does for families that cannot pair (`EOPNOTSUPP`), other families
   `EAFNOSUPPORT`, and `SOCK_SEQPACKET` `ESOCKTNOSUPPORT`.
+- `getsockname` and `getpeername` answer on them with the family alone (a pair has no name).
 - `read`, `write`, `send`, `recv`, `ppoll`, `dup` and `close` work on them; `sendmsg`/`recvmsg`, `shutdown` and the
   socket options are not implemented.
 - `read`/`readv` and `write`/`writev`/`send` block as on pipes, `ppoll` never waits on them, `EPIPE` comes with `SIGPIPE` unless `send` has `MSG_NOSIGNAL` (the guest starts with `SIGPIPE` at its default even when `run-elf`'s own parent ignored it),
@@ -855,6 +891,7 @@ These were last fully checked against the source at `main` (`6085cad`, 17 Dec 20
   `PTRUE`/`PTRUES`, `PFALSE`, `PTEST`, `BRKA`/`BRKB`/`BRKAS`/`BRKBS`, predicate `AND`/`BIC`/`EOR`/`ORR`/`NAND`/`NOR`/`ORN`
   (`S`), `WHILELT`/`WHILELO`/`WHILELE`/`WHILELS`, `INDEX`, `SEL`, `COMPACT`, vector and predicate
   `ZIP1`/`ZIP2`/`UZP1`/`UZP2`/`TRN1`/`TRN2`, `EXT` (destructive), one-register `TBL`, `REV` (vector and predicate),
+  `SUNPKLO`/`SUNPKHI`/`UUNPKLO`/`UUNPKHI`, `PUNPKLO`/`PUNPKHI`,
   predicated `SCVTF`/`UCVTF`/`FCVTZS`/`FCVTZU`/`FCVT` (half, single, double), `MOVPRFX`, `DUP` element/GPR/imm, `CPY` imm,
   `LDR`/`STR Zt`, `LDR`/`STR Pt`, `LD1{B,H,W,D}`/`ST1{B,H,W,D}` including widening `LD1`/`LD1S{B,H,W}` and narrowing
   `ST1{B,H,W}`, unpredicated and predicated `ADD`/`SUB`/`MUL`/`MLA`/`MLS`/`MAD`/`MSB`,
@@ -874,6 +911,11 @@ These were last fully checked against the source at `main` (`6085cad`, 17 Dec 20
   words of these encodings that qemu runs. Counts, from a local run that is not committed: 134,688 words
   enumerated against the decoder, and 64,738 defined words (438,720 executions) with identical results. The `sve-kat`
   harness now includes these forms.
+- The element counts on vectors (`INCH`/`INCW`/`INCD`, `DECH`/`DECW`/`DECD`) and the saturating counts `SQINC`, `UQINC`,
+  `SQDEC` and `UQDEC` (`H`/`W`/`D` on a vector; `B`/`H`/`W`/`D` on a general register, `X` and `W` forms) also run on all
+  three. From a local run that is not committed: the decoder accepts exactly the 819,200 words that `objdump` names as
+  these instructions, and 26,100 of them (156,600 executions) gave the same results in `qemu-aarch64` 8.2.2, the
+  interpreter and Tier-3. The `sve-kat` harness includes them, so CI compares them with its `ubuntu-24.04-arm` runner.
 - The SVE2 bitwise ternary instructions `EOR3`, `BCAX`, `BSL`, `BSL1N`, `BSL2N` and `NBSL`, the
   absolute-difference-and-accumulate pair `SABA`/`UABA`, and the predicated halving adds and subtracts
   `SHADD`/`UHADD`/`SHSUB`/`UHSUB`/`SRHADD`/`URHADD`/`SHSUBR`/`UHSUBR`, and the predicated saturating adds and subtracts
@@ -892,6 +934,9 @@ These were last fully checked against the source at `main` (`6085cad`, 17 Dec 20
   `SQDMLALB`/`SQDMLALT`/`SQDMLSLB`/`SQDMLSLT`, and the saturating extract narrow
   `SQXTNB`/`SQXTNT`/`UQXTNB`/`UQXTNT`/`SQXTUNB`/`SQXTUNT` (all three source sizes), and the shift right narrow
   `SHRNB`/`SHRNT`/`RSHRNB`/`RSHRNT`/`SQSHRNB`/`SQSHRNT`/`SQRSHRNB`/`SQRSHRNT`/`UQSHRNB`/`UQSHRNT`/`UQRSHRNB`/`UQRSHRNT`/`SQSHRUNB`/`SQSHRUNT`/`SQRSHRUNB`/`SQRSHRUNT` (all three source sizes and every shift amount), and the narrowing adds and subtracts `ADDHNB`/`ADDHNT`/`RADDHNB`/`RADDHNT`/`SUBHNB`/`SUBHNT`/`RSUBHNB`/`RSUBHNT` (all three source sizes), and the shift left long `SSHLLB`/`SSHLLT`/`USHLLB`/`USHLLT` (all three source sizes and every shift amount), and the shift right and accumulate `SSRA`/`USRA`/`SRSRA`/`URSRA` and shift and insert `SRI`/`SLI` (all four element sizes and every shift amount), and the polynomial multiply long `PMULLB`/`PMULLT` (H from B and D from S), also run (the first SVE2 pieces; the rest of SVE2 is not built).
+- The SVE2 pointer overlap predicates `WHILEWR` and `WHILERW` also run on all three. For pointers less than one element
+  apart but not equal they follow the Arm pseudocode (every element active); `qemu-aarch64` 8.2.2 makes none active
+  there. The `sve-kat` harness includes these cases, so CI compares them with its `ubuntu-24.04-arm` runner.
 - Remaining SVE encodings, the rest of SVE2, SME and MTE remain unimplemented, and none of these is advertised in
   `AT_HWCAP` or `AT_HWCAP2` yet.
 - Tried unimplemented encodings (e.g. `SADDV .D`, SME `ZERO`, MTE `STG` and `IRG`) stop the run as `unimplemented_insn`

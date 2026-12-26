@@ -239,6 +239,14 @@ fn drive_with_clock(
                 }
             }
         }
+        // natively the guest is the only process, so nothing could send it SIGCONT
+        if proc.stopped {
+            return Err(NativeError::Unimplemented {
+                pc: cpu.regs.pc,
+                nr: 0,
+                why: "a stop signal stopped the only guest process, and nothing can continue it".into(),
+            });
+        }
         match engine.run(cpu, mmu, &tick) {
             NceExit::Svc(id) => {
                 last_svc = elapsed();
@@ -278,6 +286,10 @@ fn drive_with_clock(
                     // a signal aimed at another process: natively the guest is the only process,
                     // so no task answers to the pid, as on a Linux with just this guest
                     SvcAction::Kill { .. } => {
+                        cpu.regs.write_x(0, -ESRCH as u64);
+                    }
+                    // a PI futex owner or a get_robust_list pid that is no thread of this process: there is no other
+                    SvcAction::PiOwnerElsewhere { .. } | SvcAction::RobustList { .. } => {
                         cpu.regs.write_x(0, -ESRCH as u64);
                     }
                     // pidfd_open: natively the guest is the only process, so only its own pid

@@ -910,6 +910,76 @@ fn a_write_with_no_room_waits_for_the_reader_on_every_tier() {
     }
 }
 
+const DEVZERO: &[u8] = include_bytes!("../../tests/linux-elf/bin/devzero.elf");
+
+/// `devzero.c`: `/dev/zero` reads as zeros, discards writes, answers 0 to a seek and is character device 1:5.
+/// `devzero.expected` is what this same ELF prints under `qemu-aarch64` 8.2.2.
+#[test]
+fn dev_zero_reads_as_zeros_on_every_tier() {
+    let want = normalize_newlines(include_str!("../../tests/linux-elf/devzero.expected"));
+    for tier in TIERS {
+        let (r, out) = go(DEVZERO, &["devzero"], tier);
+        assert_eq!(out, want, "{tier:?}: {r:?}");
+        assert_eq!(r.stop, Stop::Exited(0), "{tier:?}: {r:?}");
+    }
+}
+
+const SOCKNAME: &[u8] = include_bytes!("../../tests/linux-elf/bin/sockname.elf");
+
+/// `sockname.c`: getsockname and getpeername on a socketpair, and what they refuse.
+/// `sockname.expected` is what this same ELF prints under `qemu-aarch64` 8.2.2.
+#[test]
+fn getsockname_and_getpeername_answer_as_on_linux_on_every_tier() {
+    let want = normalize_newlines(include_str!("../../tests/linux-elf/sockname.expected"));
+    for tier in TIERS {
+        let (r, out) = go(SOCKNAME, &["sockname"], tier);
+        assert_eq!(out, want, "{tier:?}: {r:?}");
+        assert_eq!(r.stop, Stop::Exited(0), "{tier:?}: {r:?}");
+    }
+}
+
+const PAUSEWAIT: &[u8] = include_bytes!("../../tests/linux-elf/bin/pausewait.elf");
+
+/// `pausewait.c`: `pause()` waits until a handled signal from another process, a child's exit or a thread.
+/// `pausewait.expected` is what this same ELF prints under `qemu-aarch64` 8.2.2.
+#[test]
+fn pause_waits_for_a_signal_on_every_tier() {
+    let want = normalize_newlines(include_str!("../../tests/linux-elf/pausewait.expected"));
+    for tier in TIERS {
+        let (r, out) = go(PAUSEWAIT, &["pausewait"], tier);
+        assert_eq!(out, want, "{tier:?}: {r:?}");
+        assert_eq!(r.stop, Stop::Exited(0), "{tier:?}: {r:?}");
+    }
+}
+
+const FIONBIO: &[u8] = include_bytes!("../../tests/linux-elf/bin/fionbio.elf");
+
+/// `fionbio.c`: `ioctl(FIONBIO)` sets and clears `O_NONBLOCK` on the open file description, and `FIOCLEX` and
+/// `FIONCLEX` the descriptor's own flag. `fionbio.expected` is what this same ELF prints under `qemu-aarch64` 8.2.2.
+#[test]
+fn ioctl_sets_the_descriptor_flags_as_on_linux_on_every_tier() {
+    let want = normalize_newlines(include_str!("../../tests/linux-elf/fionbio.expected"));
+    for tier in TIERS {
+        let (r, out) = go(FIONBIO, &["fionbio"], tier);
+        assert_eq!(out, want, "{tier:?}: {r:?}");
+        assert_eq!(r.stop, Stop::Exited(0), "{tier:?}: {r:?}");
+    }
+}
+
+const DEVFD: &[u8] = include_bytes!("../../tests/linux-elf/bin/devfd.elf");
+
+/// `devfd.c`: `/dev/fd/N`, `/proc/self/fd/N`, `/dev/stdout` and `/dev/stderr` open what the descriptor refers to.
+/// `devfd.expected` is what this same ELF prints under `qemu-aarch64` 8.2.2.
+#[test]
+fn dev_fd_opens_what_the_descriptor_refers_to_on_every_tier() {
+    let want = normalize_newlines(include_str!("../../tests/linux-elf/devfd.expected"));
+    for tier in TIERS {
+        let (r, out) = go(DEVFD, &["devfd"], tier);
+        assert_eq!(out, want, "{tier:?}: {r:?}");
+        assert_eq!(r.stop, Stop::Exited(0), "{tier:?}: {r:?}");
+    }
+}
+
 /// Sets `SIGPIPE` to `SIG_IGN`, as a program must on Linux to see `EPIPE` from a write with no reader.
 fn ignore_sigpipe(proc: &mut super::syscalls::Process, mem: &mut crate::mmu::Memory) {
     const ACT: u64 = 0x7000_0000;
@@ -1055,6 +1125,241 @@ fn rt_sigsuspend_waits_for_a_handled_signal_on_every_tier() {
             let out = String::from_utf8_lossy(&cap.out);
             assert_eq!(out, want, "{tier:?} deterministic={deterministic}: {r:?}");
             assert_eq!(r.stop, Stop::Exited(0), "{tier:?} deterministic={deterministic}");
+        }
+    }
+}
+
+const ROBUST: &[u8] = include_bytes!("../../tests/linux-elf/bin/robust.elf");
+
+/// `robust.c` (#1091): the locks a thread lists with `set_robust_list` are marked `FUTEX_OWNER_DIED` and a waiter is
+/// woken when the thread exits, or when its process exits, is killed or execs; `get_robust_list` answers for any
+/// thread. `qemu-aarch64` answers `set_robust_list` with `ENOSYS`, so `robust.expected` is what the same calls print
+/// on real Linux (x86_64 6.18), and CI runs this ELF on real AArch64 Linux.
+#[test]
+fn robust_futex_lists_are_walked_on_every_tier() {
+    let want = normalize_newlines(include_str!("../../tests/linux-elf/robust.expected"));
+    for tier in TIERS {
+        for deterministic in [false, true] {
+            let mut cap = Capture::default();
+            let opts = Options {
+                tier,
+                deterministic,
+                max_instructions: 100_000_000,
+                ..Options::default()
+            };
+            let r = run(ROBUST, &["robust".into()], &opts, &mut cap, &mut |_| {});
+            let out = String::from_utf8_lossy(&cap.out);
+            assert_eq!(out, want, "{tier:?} deterministic={deterministic}: {r:?}");
+            assert_eq!(r.stop, Stop::Exited(0), "{tier:?} deterministic={deterministic}");
+        }
+    }
+}
+
+const PIFUTEX: &[u8] = include_bytes!("../../tests/linux-elf/bin/pifutex.elf");
+
+/// `pifutex.c` (#1091): the PI futex operations, their error codes, the hand-over to the longest waiter, and what an
+/// owner that exits leaves behind. `pifutex.expected` is what this same ELF printed under `qemu-aarch64` 8.2.2 on
+/// `x86_64` Linux 6.18, and CI runs it on real `AArch64` Linux.
+#[test]
+fn pi_futexes_behave_as_on_linux_on_every_tier() {
+    let want = normalize_newlines(include_str!("../../tests/linux-elf/pifutex.expected"));
+    for tier in TIERS {
+        for (deterministic, seed) in [(false, None), (false, Some(42)), (true, None), (true, Some(7))] {
+            let mut cap = Capture::default();
+            let opts = Options {
+                tier,
+                deterministic,
+                seed,
+                max_instructions: 100_000_000,
+                ..Options::default()
+            };
+            let r = run(PIFUTEX, &["pifutex".into()], &opts, &mut cap, &mut |_| {});
+            let out = String::from_utf8_lossy(&cap.out);
+            assert_eq!(out, want, "{tier:?} deterministic={deterministic} seed={seed:?}: {r:?}");
+            assert_eq!(
+                r.stop,
+                Stop::Exited(0),
+                "{tier:?} deterministic={deterministic} seed={seed:?}"
+            );
+        }
+    }
+}
+
+/// A PI futex word that names a thread of another guest process: `TRYLOCK_PI` answers `EAGAIN` as on Linux, and a
+/// lock, with no futex wake across processes, stops the run with that reason instead of waiting for ever.
+#[test]
+fn a_pi_futex_owned_by_another_process_stops_the_run_on_every_tier() {
+    let mut g = GuestAsm::new();
+    let lock = g.scratch(4);
+    let status = g.scratch(4);
+    let lock_pi = |g: &mut GuestAsm, op: u16| {
+        g.addr(0, lock);
+        g.movz(1, op);
+        g.zero(2);
+        g.zero(3);
+        g.syscall(98); // futex
+    };
+    lock_pi(&mut g, 6); // FUTEX_LOCK_PI
+    // fork: clone(SIGCHLD), so the child's copy of the word names the parent
+    g.movz(0, 0x11);
+    for reg in 1..=4 {
+        g.zero(reg);
+    }
+    g.syscall(220); // clone
+    let to_child = g.branch_if_zero(0);
+    wait4_and_exit_status(&mut g, status);
+    let child = g.code.len();
+    g.patch_branch(to_child, child);
+    lock_pi(&mut g, 8); // FUTEX_TRYLOCK_PI
+    g.word(0x9100_2C00); // add x0, x0, #11 (EAGAIN)
+    g.expect_zero(0, 5);
+    lock_pi(&mut g, 6);
+    g.movz(0, 0);
+    g.syscall(93); // exit
+    let elf = g.elf();
+    for tier in TIERS {
+        let (r, out) = go(&elf, &["piowner"], tier);
+        let Stop::Failed { diagnosis, .. } = &r.stop else {
+            panic!("{tier:?}: {r:?}");
+        };
+        assert!(
+            diagnosis.contains("a PI futex held by a thread of another guest process"),
+            "{tier:?}: {diagnosis}"
+        );
+        assert!(out.is_empty(), "{tier:?}");
+    }
+}
+
+const COARSE: &[u8] = include_bytes!("../../tests/linux-elf/bin/coarse.elf");
+
+/// `coarse.c`: `CLOCK_REALTIME_COARSE` and `CLOCK_MONOTONIC_COARSE` can be read and have a tick's resolution, and
+/// cannot be slept on or made a timer. `coarse.expected` is what the same calls print on real `x86_64` Linux 6.18
+/// (`qemu-aarch64` differs: it reads a sleep's request before the kernel refuses the clock), and CI runs this ELF on
+/// real `AArch64` Linux.
+#[test]
+fn the_coarse_clocks_answer_as_on_linux_on_every_tier() {
+    let want = normalize_newlines(include_str!("../../tests/linux-elf/coarse.expected"));
+    for tier in TIERS {
+        for deterministic in [false, true] {
+            let mut cap = Capture::default();
+            let opts = Options {
+                tier,
+                deterministic,
+                max_instructions: 100_000_000,
+                ..Options::default()
+            };
+            let r = run(COARSE, &["coarse".into()], &opts, &mut cap, &mut |_| {});
+            let out = String::from_utf8_lossy(&cap.out);
+            assert_eq!(out, want, "{tier:?} deterministic={deterministic}: {r:?}");
+            assert_eq!(r.stop, Stop::Exited(0), "{tier:?} deterministic={deterministic}");
+        }
+    }
+}
+
+const FUTEXKEYS: &[u8] = include_bytes!("../../tests/linux-elf/bin/futexkeys.elf");
+
+/// `futexkeys.c` (#1091): private and shared futexes on one word are woken and requeued apart, the exit and
+/// robust-list wakes are shared ones, and bad addresses fail as Linux builds a key. `futexkeys.expected` is what the
+/// same calls print on real `x86_64` Linux 6.18 (`qemu-aarch64` differs only in the robust list, which it lacks),
+/// and CI runs this ELF on real `AArch64` Linux.
+#[test]
+fn private_and_shared_futexes_are_apart_on_every_tier() {
+    let want = normalize_newlines(include_str!("../../tests/linux-elf/futexkeys.expected"));
+    for tier in TIERS {
+        for (deterministic, seed) in [(false, None), (false, Some(42)), (true, None), (true, Some(7))] {
+            let mut cap = Capture::default();
+            let opts = Options {
+                tier,
+                deterministic,
+                seed,
+                max_instructions: 100_000_000,
+                ..Options::default()
+            };
+            let r = run(FUTEXKEYS, &["futexkeys".into()], &opts, &mut cap, &mut |_| {});
+            let out = String::from_utf8_lossy(&cap.out);
+            assert_eq!(out, want, "{tier:?} deterministic={deterministic} seed={seed:?}: {r:?}");
+            assert_eq!(
+                r.stop,
+                Stop::Exited(0),
+                "{tier:?} deterministic={deterministic} seed={seed:?}"
+            );
+        }
+    }
+}
+
+const STOPCONT: &[u8] = include_bytes!("../../tests/linux-elf/bin/stopcont.elf");
+
+/// `stopcont.c` (#1091): `SIGSTOP`, `SIGTSTP`, `SIGTTIN` and `SIGTTOU` stop a process, `SIGCONT` resumes it, and
+/// `wait4`, `waitid` and `SIGCHLD` report both. `stopcont.expected` is what the same calls print on real Linux
+/// (x86_64 6.18; `qemu-aarch64` 8.2.2 loses a stop's `si_status` and ignores `SA_NOCLDSTOP`), and CI runs this ELF
+/// on real AArch64 Linux.
+#[test]
+fn processes_stop_and_continue_on_every_tier() {
+    let want = normalize_newlines(include_str!("../../tests/linux-elf/stopcont.expected"));
+    for tier in TIERS {
+        for (deterministic, seed) in [(false, None), (true, None), (false, Some(7))] {
+            let mut cap = Capture::default();
+            let opts = Options {
+                tier,
+                deterministic,
+                seed,
+                max_instructions: 100_000_000,
+                ..Options::default()
+            };
+            let r = run(STOPCONT, &["stopcont".into()], &opts, &mut cap, &mut |_| {});
+            let out = String::from_utf8_lossy(&cap.out);
+            assert_eq!(out, want, "{tier:?} deterministic={deterministic} seed={seed:?}: {r:?}");
+            assert_eq!(
+                r.stop,
+                Stop::Exited(0),
+                "{tier:?} deterministic={deterministic} seed={seed:?}"
+            );
+        }
+    }
+}
+
+/// Nothing in the run can send `SIGCONT` to a first process that stopped itself, or continue the child a plain wait
+/// is for: the run stops as other deadlocks do, where a shell would leave the job stopped.
+#[test]
+fn a_stop_that_nothing_can_end_is_a_deadlock_on_every_tier() {
+    let mut alone = GuestAsm::new();
+    alone.syscall(172); // getpid
+    alone.movz(1, 19);
+    alone.syscall(129); // kill(pid, SIGSTOP)
+    alone.movz(0, 0);
+    alone.syscall(93); // exit
+
+    let mut waiting = GuestAsm::new();
+    waiting.movz(0, 17);
+    for reg in 1..=4 {
+        waiting.zero(reg);
+    }
+    waiting.syscall(220); // clone(SIGCHLD)
+    let child = waiting.branch_if_zero(0);
+    waiting.zero(0); // any child
+    for reg in 1..=3 {
+        waiting.zero(reg);
+    }
+    waiting.syscall(260); // wait4, without WUNTRACED
+    waiting.movz(0, 1);
+    waiting.syscall(93);
+    let here = waiting.code.len();
+    waiting.patch_branch(child, here);
+    waiting.syscall(172);
+    waiting.movz(1, 19);
+    waiting.syscall(129);
+    waiting.movz(0, 0);
+    waiting.syscall(93);
+
+    for (name, elf) in [("alone", alone.elf()), ("waiting", waiting.elf())] {
+        for tier in TIERS {
+            let (r, _) = go(&elf, &[name], tier);
+            let Stop::Failed { status, diagnosis } = &r.stop else {
+                panic!("{name} {tier:?}: {r:?}")
+            };
+            assert_eq!(*status, 73, "{name} {tier:?}: {diagnosis}");
+            assert!(diagnosis.starts_with("deadlock: "), "{name} {tier:?}: {diagnosis}");
+            assert!(diagnosis.contains("SIGCONT"), "{name} {tier:?}: {diagnosis}");
         }
     }
 }
@@ -3022,8 +3327,9 @@ impl GuestAsm {
         at
     }
 
-    /// Zeroed scratch bytes in the data area; returns their label.
+    /// Zeroed scratch bytes in the data area, 4-byte aligned as a futex word must be; returns their label.
     fn scratch(&mut self, len: usize) -> u64 {
+        self.data.resize(self.data.len().next_multiple_of(4), 0);
         let at = self.data.len() as u64;
         self.data.resize(self.data.len() + len, 0);
         at
@@ -12739,10 +13045,10 @@ fn lseek_seek_data_and_seek_hole_on_non_regular_files_match_linux() {
 }
 
 /// `/dev` is a directory that lists the virtual device nodes, and those entries open. Reference: Linux 6.x arm64
-/// in Docker on Apple M3 (`stat("/dev")` is a `drwxr-xr-x` directory, `readdir` shows `.`, `..`, `null`, `random`, `urandom`;
+/// in Docker on Apple M3 (`stat("/dev")` is a `drwxr-xr-x` directory, `readdir` shows `.`, `..`, `null`, `random`, `urandom`, `zero`;
 /// the real `/dev` has more entries, in a different order, so only the presence of these is compared).
 #[test]
-fn dev_is_a_virtual_directory_listing_null_random_and_urandom() {
+fn dev_is_a_virtual_directory_listing_its_device_nodes() {
     use super::syscalls::{EISDIR, Outcome, Process, SYS_FSTAT, SYS_GETDENTS64, SYS_NEWFSTATAT, SYS_OPENAT, SYS_READ};
     use crate::mmu::{Memory, Permission};
     const AT_FDCWD: u64 = -100i64 as u64;
@@ -12793,6 +13099,7 @@ fn dev_is_a_virtual_directory_listing_null_random_and_urandom() {
         ("random", 8),
         ("shm", 4),
         ("urandom", 8),
+        ("zero", 8),
     ]
     .iter()
     .map(|&(n, t)| (n.to_string(), t))
@@ -12804,8 +13111,8 @@ fn dev_is_a_virtual_directory_listing_null_random_and_urandom() {
         "end of directory"
     );
 
-    // both listed entries open from their absolute path
-    for path in [&b"/dev/urandom\0"[..], b"/dev/random\0", b"/dev/null\0"] {
+    // the listed entries open from their absolute path
+    for path in [&b"/dev/urandom\0"[..], b"/dev/random\0", b"/dev/null\0", b"/dev/zero\0"] {
         mem.write_bytes(0x10000, path).unwrap();
         let fd = call(SYS_OPENAT, [AT_FDCWD, 0x10000, 0, 0, 0, 0], &mut mem);
         assert!(fd >= 3, "{path:?}");
