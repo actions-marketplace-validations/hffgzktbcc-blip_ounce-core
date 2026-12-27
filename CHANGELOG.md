@@ -2,17 +2,22 @@
 
 Notable changes to ounce-core. Release notes for the current and recent versions live under `docs/releases/`; older ones are on the GitHub Releases page.
 
-## Unreleased
-
 ## v1.3.0 (2026-12-28)
 
+- Changed: `run-elf --cpu=tier4` translates a block after 1024 entries, not 64, so short programs run faster under Tier-4.
+  `OUNCE_TIER4_THRESHOLD` sets the count. `diverge` and `lab` keep 64, so that they compare compiled code.
 - Fixed: in `run-elf`, a process that only computed kept the CPU for ever unless it shared memory, so a parent that looked at a busy child (`waitpid` with `WNOHANG`, a `timeout`, a pipe read) never ran again and the run ended with the instruction budget used up. Processes now take turns every 1,000,000 instructions.
+- Changed: the `run-elf` scratch area (`/tmp`, `/var/tmp`, `/dev/shm`) holds up to 4096 files, pipes and directories, where it held 256; CPython's tests that unpack an archive there ran out. The 256 MiB total is unchanged.
+- Fixed: in `run-elf`, removing files while listing their directory (a `readdir` and `unlink` loop) skipped names, so the directory stayed non-empty. A listing now carries on after the last name it gave.
+- Fixed: a `run-elf` directory listing gave each name a made-up `d_ino` that `stat` did not agree with (CPython's `os.scandir().inode()`, `ls -i`, `find -inum`). It is now the number `stat` reports.
+- Fixed: `run-elf` stopped the whole run when a program armed a CPU-time timer (`setitimer` with `ITIMER_VIRTUAL` or `ITIMER_PROF`), as CPython's `test_signal` does. Both now run and send `SIGVTALRM` and `SIGPROF`, counting one nanosecond for each instruction the process retires.
 - Fixed: in `run-elf`, a thread's `sleep` returned at once without sleeping while another thread could run, and stopped the whole program while none could, so a pacing loop spun and another thread's time limit ran out late.
 - Fixed: in `run-elf`, one thread could keep the others from running. A `futex`, `poll`, `select` or `epoll_wait` time limit did not run out while another thread had work, so a CPython program with a computing thread beside one in `Event.wait(0.5)` never finished; and a thread that kept making system calls never gave up the CPU.
 - Verify: a published known-answer check for Grover search, [`grover-bbht-1996`](docs/verify/paper-checks/grover-bbht-1996/grover.c): a classical state-vector simulation in C (no quantum hardware) compared with the closed formula of Boyer, Brassard, Høyer and Tapp within 1e-11. There are now 110 checks.
 - Verify: a published known-answer check for tunnelling, [`barrier-tunnelling`](docs/verify/paper-checks/barrier-tunnelling/tunnel.c): the Schrödinger equation for a rectangular barrier solved numerically in C (a classical simulation, no quantum hardware), compared with the closed-form transmission coefficient of OpenStax University Physics Volume 3, section 7.6, within 1e-10. There are now 110 checks.
 - Science: a paper receipt for the hydrogen molecule, [`0907.3642`](docs/science/paper-receipts/0907.3642/RECEIPT.md): OpenFermion and NumPy running under `run-elf` get the ground-state energy within 1e-4 Ha of the published value and print the same bytes as under QEMU. A classical calculation; no quantum hardware.
 - Docs: the lab page's Analogue Hawking card put the correlation dip at rho=1.60; it is at rho=1.25. The card and `tools/analogue-hawking` now cover the full-length run (t = 150): 480 of its 6,000 trajectories ran under Ounce Core and matched the chip.
+- Fixed: `run-elf` answered `ENOSYS` to `setfsuid` and `setfsgid`, which Linux never refuses; ncurses calls them when it reads a terminal description, so `import readline` in Python printed two `unimplemented Linux syscall` lines.
 - Fixed: `run-elf` answered `ENOSYS` to `sched_setscheduler`, `sched_setparam`, `setreuid` and `setregid`, and `ESRCH` to a forked child or a thread that named itself (by pid, thread id or its own process group) in `getpriority`, `setpriority`, a scheduler query or an affinity call. They now answer as Linux does for an unprivileged process, and `sched_getscheduler` reports the policy that was set.
 - Fixed: in `run-elf`, when every thread was waiting, timed waits ran out together in thread order and `futex` ones without their time passing, so a long `futex`, `select` or `epoll_wait` timeout could end before a shorter one: Python's `threading.Event.wait(5)` returned `False` with a `Timer` due in 0.05 s. The soonest now ends first and takes its time, and an unreadable or invalid `futex` timeout is `EFAULT` or `EINVAL` as on Linux.
 - Fixed: in `run-elf`, a thread blocked in `read` on a timerfd put the whole program to sleep until the timer fired, even with other threads ready to run, so a program with a ticking timer thread (GHC's runtime, as in `pandoc`) got 20,000 instructions done per tick and did not finish. The other threads now run while it waits.

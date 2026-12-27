@@ -1252,6 +1252,31 @@ fn a_sleeping_thread_lets_the_others_run_on_every_tier() {
     }
 }
 
+const CPUITIMER: &[u8] = include_bytes!("../../tests/linux-elf/bin/cpuitimer.elf");
+
+/// `cpuitimer.c`: `ITIMER_VIRTUAL` and `ITIMER_PROF` count their own process's CPU time. `cpuitimer.expected` is what
+/// this same ELF prints under `qemu-aarch64` 8.2.2.
+#[test]
+fn cpu_time_timers_signal_the_process_that_computes_on_every_tier() {
+    let want = normalize_newlines(include_str!("../../tests/linux-elf/cpuitimer.expected"));
+    for tier in TIERS {
+        for deterministic in [false, true] {
+            let mut cap = Capture::default();
+            // a timer that never fires leaves the loops to end by themselves, well inside the budget
+            let opts = Options {
+                tier,
+                deterministic,
+                max_instructions: 3_000_000_000,
+                ..Options::default()
+            };
+            let r = run(CPUITIMER, &["cpuitimer".to_string()], &opts, &mut cap, &mut |_| {});
+            let out = String::from_utf8_lossy(&cap.out);
+            assert_eq!(out, want, "{tier:?} deterministic={deterministic}: {r:?}");
+            assert_eq!(r.stop, Stop::Exited(0), "{tier:?} deterministic={deterministic}: {r:?}");
+        }
+    }
+}
+
 const BUSYCHILD: &[u8] = include_bytes!("../../tests/linux-elf/bin/busychild.elf");
 
 /// `busychild.c`: a child that only computes gives its parent the CPU back after a `wait4` with `WNOHANG`, a
@@ -8351,8 +8376,8 @@ fn statfs_reports_scratch_limits_and_a_read_only_root() {
             65536,
             65536,
             65536,
-            256,
-            256,
+            4096,
+            4096,
             0,
             255,
             4096,
@@ -8364,12 +8389,12 @@ fn statfs_reports_scratch_limits_and_a_read_only_root() {
         ]
     );
     assert_eq!(mem.read_u64(0x11078).unwrap(), u64::MAX);
-    // a 5000-byte scratch file takes two blocks and one of the 256 files
+    // a 5000-byte scratch file takes two blocks and one of the 4096 files
     let p = path(&mut mem, "/tmp/f.bin");
     let fd = call(56, [AT_FDCWD, p, 0o102, 0o644, 0, 0], &mut mem) as u64;
     assert_eq!(call(64, [fd, 0x10800, 5000, 0, 0, 0], &mut mem), 5000);
     assert_eq!(call(SYS_FSTATFS, [fd, 0x11000, 0, 0, 0, 0], &mut mem), 0);
-    assert_eq!(&words(&mem)[2..7], &[65536, 65534, 65534, 256, 255]);
+    assert_eq!(&words(&mem)[2..7], &[65536, 65534, 65534, 4096, 4095]);
     // --root: unknown type (0), ST_VALID|ST_RDONLY|ST_NOSUID|ST_NODEV, nothing free
     let p = path(&mut mem, "/etc/hostname");
     assert_eq!(call(SYS_STATFS, [p, 0x11000, 0, 0, 0, 0], &mut mem), 0);
@@ -8628,11 +8653,11 @@ fn open_with_o_tmpfile_gives_a_nameless_scratch_file() {
     assert_eq!(open(&mut proc, &mut mem, &mut out, "/tmp/nope", O_RDWR), -ENOENT);
 }
 
-/// The scratch area allows 256 files, 64 MiB per file and 256 MiB in total (it was 64 files, 16 MiB and 64 MiB), and
-/// refuses the next one past each edge with the Linux error: `ENOSPC` for the 257th file and for the total, `EFBIG` for
+/// The scratch area allows 4096 files, 64 MiB per file and 256 MiB in total (it was 256 files), and
+/// refuses the next one past each edge with the Linux error: `ENOSPC` for the 4097th file and for the total, `EFBIG` for
 /// one file over 64 MiB. `ftruncate` is used to grow files so the test is quick (the same limits apply to `write`).
 #[test]
-fn scratch_area_limits_are_256_files_64_mib_per_file_and_256_mib_total() {
+fn scratch_area_limits_are_4096_files_64_mib_per_file_and_256_mib_total() {
     use super::syscalls::{EFBIG, ENOSPC, Outcome, Process};
     use crate::mmu::{Memory, Permission};
     const AT_FDCWD: u64 = -100i64 as u64;
@@ -8686,8 +8711,8 @@ fn scratch_area_limits_are_256_files_64_mib_per_file_and_256_mib_total() {
         call(&mut proc, &mut mem, &mut out, 46, [extra as u64, 1, 0, 0, 0, 0]),
         -ENOSPC
     );
-    // empty files: with 5 already (4 big + extra), up to 256 are allowed and the 257th is ENOSPC (it was 64)
-    for i in 5..256 {
+    // empty files: with 5 already (4 big + extra), up to 4096 are allowed and the 4097th is ENOSPC (it was 256)
+    for i in 5..4096 {
         let fd = create(&mut proc, &mut mem, &mut out, &format!("/tmp/f{i}"));
         assert!(fd >= 3, "creating file number {i} returned {fd}");
         assert_eq!(call(&mut proc, &mut mem, &mut out, 57, [fd as u64, 0, 0, 0, 0, 0]), 0);
@@ -9538,6 +9563,109 @@ fn landlock_syscalls_return_enosys_and_are_named() {
             Outcome::Return(-ENOSYS)
         );
     }
+}
+
+const DIRENTINO: &[u8] = include_bytes!("../../tests/linux-elf/bin/direntino.elf");
+
+/// `direntino.c`: a directory listing gives each name the inode number `fstatat` gives it. `direntino.expected` is
+/// what this same ELF prints under `qemu-aarch64` 8.2.2.
+#[test]
+fn a_directory_listing_gives_the_inode_numbers_stat_gives_on_every_tier() {
+    let want = normalize_newlines(include_str!("../../tests/linux-elf/direntino.expected"));
+    for tier in TIERS {
+        for deterministic in [false, true] {
+            let mut cap = Capture::default();
+            let opts = Options {
+                tier,
+                deterministic,
+                ..Options::default()
+            };
+            let r = run(DIRENTINO, &["direntino".to_string()], &opts, &mut cap, &mut |_| {});
+            let out = String::from_utf8_lossy(&cap.out);
+            assert_eq!(out, want, "{tier:?} deterministic={deterministic}: {r:?}");
+            assert_eq!(r.stop, Stop::Exited(0), "{tier:?} deterministic={deterministic}: {r:?}");
+        }
+    }
+}
+
+const DIRPOS: &[u8] = include_bytes!("../../tests/linux-elf/bin/dirpos.elf");
+
+/// `dirpos.c`: lists a scratch directory of 300 files while removing them, as `rm` does, and seeks back to a
+/// `d_off`. `dirpos.expected` is what this same ELF prints under `qemu-aarch64` 8.2.2 as uid 1000.
+#[test]
+fn a_directory_listing_skips_no_name_while_files_are_removed_on_every_tier() {
+    let want = normalize_newlines(include_str!("../../tests/linux-elf/dirpos.expected"));
+    for tier in TIERS {
+        for deterministic in [false, true] {
+            let mut cap = Capture::default();
+            let opts = Options {
+                tier,
+                deterministic,
+                ..Options::default()
+            };
+            let r = run(DIRPOS, &["dirpos".to_string()], &opts, &mut cap, &mut |_| {});
+            let out = String::from_utf8_lossy(&cap.out);
+            assert_eq!(out, want, "{tier:?} deterministic={deterministic}: {r:?}");
+            assert_eq!(r.stop, Stop::Exited(0), "{tier:?} deterministic={deterministic}: {r:?}");
+        }
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn host_root_listing_gives_the_host_inode_numbers() {
+    use super::syscalls::{Outcome, Process};
+    use crate::mmu::{Memory, Permission};
+    use std::os::unix::fs::MetadataExt;
+    let dir = std::env::temp_dir().join(format!("ounce-dirent-ino-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let sub = dir.join("sub");
+    std::fs::create_dir_all(sub.join("inner")).unwrap();
+    std::fs::write(sub.join("file"), b"x").unwrap();
+    std::os::unix::fs::symlink("file", sub.join("link")).unwrap();
+
+    let mut proc = Process::new(0x10_0000);
+    proc.set_host_root(&dir).unwrap();
+    let mut mem = Memory::new();
+    mem.map_range(0x1000, 0x3000, Permission::READ_WRITE);
+    let mut out = Capture::default();
+    let at_fdcwd = (-100i64) as u64;
+
+    mem.write_bytes(0x1000, b"/sub\0").unwrap();
+    let Outcome::Return(fd) = proc.dispatch(56, [at_fdcwd, 0x1000, 0o40000, 0, 0, 0], &mut mem, &mut out) else {
+        panic!("openat failed");
+    };
+    let Outcome::Return(len) = proc.dispatch(61, [fd as u64, 0x2000, 0x1000, 0, 0, 0], &mut mem, &mut out) else {
+        panic!("getdents64 failed");
+    };
+    let mut buf = vec![0u8; len as usize];
+    mem.read_bytes(0x2000, &mut buf).unwrap();
+    let mut listed = Vec::new();
+    let mut at = 0;
+    while at < buf.len() {
+        let ino = u64::from_le_bytes(buf[at..at + 8].try_into().unwrap());
+        let reclen = usize::from(u16::from_le_bytes([buf[at + 16], buf[at + 17]]));
+        let name: Vec<u8> = buf[at + 19..at + reclen]
+            .iter()
+            .copied()
+            .take_while(|&b| b != 0)
+            .collect();
+        listed.push((String::from_utf8(name).unwrap(), ino));
+        at += reclen;
+    }
+    let want: Vec<(String, u64)> = [".", "..", "file", "inner", "link"]
+        .iter()
+        .map(|&name| {
+            let path = match name {
+                "." => sub.clone(),
+                ".." => dir.clone(),
+                _ => sub.join(name),
+            };
+            (name.to_string(), std::fs::symlink_metadata(path).unwrap().ino())
+        })
+        .collect();
+    assert_eq!(listed, want);
+    let _ = std::fs::remove_dir_all(&dir);
 }
 
 #[test]
@@ -14459,7 +14587,8 @@ fn process_and_scheduler_queries_match_linux_on_every_tier() {
     }
 }
 
-/// `procsched.c`: `sched_setscheduler`, `sched_setparam`, `setreuid` and `setregid` for an unprivileged process,
+/// `procsched.c`: `sched_setscheduler`, `sched_setparam`, `setreuid`, `setregid`, `setfsuid` and `setfsgid` for an
+/// unprivileged process,
 /// and queries naming the caller by its own pid, thread id or process group, also in a forked child.
 /// `procsched.expected` is what this same ELF prints under `qemu-aarch64` 8.2.2 as uid and gid 1000.
 #[test]

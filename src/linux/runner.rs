@@ -50,6 +50,9 @@ pub const DEFAULT_INSTRUCTION_BUDGET: u64 = 2_000_000_000;
 #[derive(Debug, Clone)]
 pub struct Options {
     pub tier: CpuTier,
+    /// Entries before Tier-4 translates a block; `None` keeps the engine's own default.
+    #[cfg_attr(not(feature = "native-jit"), allow(dead_code))]
+    pub tier4_threshold: Option<u32>,
     pub max_instructions: u64,
     pub trace_syscalls: bool,
     pub deterministic: bool,
@@ -74,6 +77,7 @@ impl Default for Options {
     fn default() -> Self {
         Self {
             tier: CpuTier::Tier3,
+            tier4_threshold: None,
             max_instructions: DEFAULT_INSTRUCTION_BUDGET,
             trace_syscalls: false,
             deterministic: false,
@@ -1653,6 +1657,10 @@ fn run_traced(
         auxv: auxv_bytes,
     } = loaded;
     let mut engine = CpuEngine::new(opts.tier);
+    #[cfg(feature = "native-jit")]
+    if let (CpuEngine::Tier4(tier4), Some(threshold)) = (&mut engine, opts.tier4_threshold) {
+        tier4.set_threshold(threshold);
+    }
     let engine_name = engine.name();
     let mut cpu = Cpu::new();
     cpu.regs.set_vl_bytes(opts.vl_bytes);
@@ -1786,13 +1794,17 @@ fn run_traced(
         tasks.wake_signal_waiters(Some(insns));
         tasks.expire_due_waits(insns);
         let task = tasks.current();
-        let pending_action = if task.proc.itimer_due() {
-            let outcome = task.proc.fire_itimer();
+        let expired = if task.proc.itimer_due() {
+            Some(task.proc.fire_itimer())
+        } else {
+            task.proc.fire_cpu_timer()
+        };
+        let pending_action = if let Some(outcome) = expired {
             // as on Linux, an interrupted exclusive sequence has to start again
             cpu.exclusive = None;
             Some(match outcome {
                 Outcome::Return(0) => {
-                    // a `select` or `epoll` wait on a signalfd may now find the `SIGALRM`
+                    // a `select` or `epoll` wait on a signalfd may now find the signal
                     if task.proc.has_signalfds() {
                         task.threads.io_changed();
                     }
@@ -1891,6 +1903,7 @@ fn run_traced(
             quantum_used += n;
             if matches!(exit, BlockExit::BudgetExceeded) && quantum_used < slice {
                 insns += n as u64;
+                task.proc.ran(n);
                 continue;
             }
             (n, exit)
@@ -1909,6 +1922,7 @@ fn run_traced(
         quantum_used = 0;
         insns += n as u64;
         task.threads.count_turn(n);
+        task.proc.ran(n);
         match exit {
             BlockExit::Svc { svc_id } => {
                 task.proc.set_retired_instructions(insns);
@@ -2491,10 +2505,34 @@ macro_rules! report_line {
     }};
 }
 
+/// Where `run-elf` translates a Tier-4 block. Translating costs more than it saves on a block that runs a few hundred
+/// times, and a cold block runs on Tier-3 meanwhile.
+const TIER4_RUN_THRESHOLD: u32 = 1024;
+
+/// `OUNCE_TIER4_THRESHOLD`, for checks that need short guests to reach the compiler, else `TIER4_RUN_THRESHOLD`.
+fn tier4_run_threshold() -> u32 {
+    let Ok(value) = std::env::var("OUNCE_TIER4_THRESHOLD") else {
+        return TIER4_RUN_THRESHOLD;
+    };
+    value.parse().unwrap_or_else(|_| {
+        report_line!("[run-elf] OUNCE_TIER4_THRESHOLD={value:?} is not a number; using {TIER4_RUN_THRESHOLD}");
+        TIER4_RUN_THRESHOLD
+    })
+}
+
+/// For a child `run-elf` that compares engines (`diverge`, `lab`): translate where the engine does by default, so that a
+/// short program still runs compiled code under Tier-4, unless the caller chose a count.
+pub(crate) fn compare_compiled_code(command: &mut std::process::Command) {
+    if std::env::var_os("OUNCE_TIER4_THRESHOLD").is_none() {
+        command.env("OUNCE_TIER4_THRESHOLD", "64");
+    }
+}
+
 /// CLI entry: `args` are everything after `run-elf`. Returns the process exit status.
 pub fn cli(args: &[String]) -> i32 {
     let mut opts = Options {
         tier: CpuTier::from_env(),
+        tier4_threshold: Some(tier4_run_threshold()),
         ..Options::default()
     };
     let mut dump_regs = false;

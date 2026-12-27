@@ -103,7 +103,7 @@ does **not** show.
 - PR matrices run smoke slices (`ubuntu-latest` for unit tests and packaging, or `ubuntu-24.04-arm` for Tier-4 and
   native execution; Windows and macOS do not run on pull requests, and the macOS unit tests run on pushes to `main`, a
   nightly 01:30 UTC schedule, the weekly run and manual runs);
-- `differential.yml` runs 3 of 63 Linux ARM64 programs (`lz4`, `xxhash`, `lua`);
+- `differential.yml` runs 5 of 64 Linux ARM64 programs (`lz4`, `xxhash`, `lua`, `sve-kat`, `sve-signal`);
 - and published known-answer checks do not run.
 - See [the detail below](#detail-for-three-long-table-rows).
 
@@ -187,8 +187,9 @@ Tier-4 counts guest instructions differently from the interpreter and Tier-3:
 - Tier-3 counts every super-block instruction exactly (matches the interpreter).
 - Tier-4 runs most instructions natively through its JIT recompiler and runs cold/untranslatable code through Tier-3
   fallback.
-- A block is compiled to native only after it has been hit `HOT_THRESHOLD` (default 64) times; before that it runs on
-  Tier-3.
+- `run-elf` compiles a block to native only after it has been hit 1024 times (`OUNCE_TIER4_THRESHOLD` changes that;
+  `diverge` and `lab` use 64);
+  before that it runs on Tier-3.
 - When `MAX_TRANSLATIONS` (131,072) is reached, `flush_translations()` frees every compiled block and clears the hot
   counters, forcing recompilation on a later pass.
 
@@ -282,7 +283,7 @@ Each bullet moves text unchanged from the row named in bold.
 - The weekly `ci.yml` schedule (Monday 03:00 UTC) and manual `workflow_dispatch` runs force all jobs regardless of
   changed files across Linux x86-64 (`ubuntu-latest`), Linux ARM64 (`ubuntu-24.04-arm`: `native-jit`, `nce`,
   `paper-checks`), macOS ARM64 (`macos-latest`) and Windows (`windows-latest`), run all 110 published known-answer checks
-  on `ubuntu-24.04-arm` (`differential.yml` runs all 63 Linux ARM64 programs on its own weekly schedule), and keep full
+  on `ubuntu-24.04-arm` (`differential.yml` runs all 64 Linux ARM64 programs on its own weekly schedule), and keep full
   GitHub job logs, `$GITHUB_STEP_SUMMARY` counts and 30-day workflow artifacts (`paper-checks-logs`;
   `linux-arm64-elf-matrix-report` in `differential.yml`) on
   [`ci.yml`](https://github.com/hffgzktbcc-blip/ounce-core/actions/workflows/ci.yml).
@@ -577,8 +578,8 @@ These were last fully checked against the source at `main` (`6085cad`, 17 Dec 20
   disposition then in force);
 - `SIG_IGN` or `SA_NOCLDWAIT` also makes the kernel auto-reap the exiting child, so `wait4` blocks while a child still
   runs and then reports `ECHILD` (a zombie the parent already had stays waitable).
-- Limits: a parent blocked in `read` (other than of a signalfd), `write`, `futex` or a similar wait is not woken by it,
-  as for `SIGALRM` (a waiting `pselect6`, `epoll_pwait` or `ppoll` is);
+- Limits: a parent blocked in a `futex` or a similar wait is not woken by it, as for `SIGALRM` (a waiting `read`,
+  `write`, `pselect6`, `epoll_pwait` or `ppoll` is);
 - tasks also switch at once when a guest polls for another process - a `wait4` or `waitid` with
   `WNOHANG` that found nothing to reap, a `waitid(P_PIDFD)` that returned `EAGAIN`, a `kill(pid, 0)` that found another
   guest process, an `rt_sigtimedwait` or signalfd `read` that returned `EAGAIN`, a `ppoll`, `pselect6` or
@@ -695,8 +696,8 @@ These were last fully checked against the source at `main` (`6085cad`, 17 Dec 20
 
 ### Files are a bounded in-memory scratch area:
 
-- `/tmp`, `/var/tmp` and `/dev/shm` (up to 256 scratch files, pipes, and subdirectories and 1024 open descriptors, 64
-  MiB per file, 256 MiB in total (raised from 64 files, 64 descriptors, 16 MiB and 64 MiB; all of it is host memory, used
+- `/tmp`, `/var/tmp` and `/dev/shm` (up to 4096 scratch files, pipes, and subdirectories and 1024 open descriptors, 64
+  MiB per file, 256 MiB in total (raised from 256 files; all of it is host memory, used
   only as files are filled); `mkdirat` creates subdirectories inside them and returns `EEXIST`, `ENOENT`, `ENOTDIR` or
   `EROFS` under `--root`), plus `open(dir, O_TMPFILE | O_RDWR)` on `/tmp`, `/var/tmp` or a scratch directory, which gives
   a nameless scratch file (not `/dev`, not a `--root` directory, and it cannot be given a name later), plus `/dev/null`,
@@ -721,6 +722,11 @@ These were last fully checked against the source at `main` (`6085cad`, 17 Dec 20
   link is `ELOOP`.
 - `getdents64` also lists `/tmp`, `/var/tmp` and `/dev` (`.`, `..`, `null`, `random`, `shm`, `urandom`, `zero`; `/dev` is a read-only
   directory, and its entries show `d_type` `DT_REG` as in the reference's Docker `/dev`).
+- `getdents64` gives each name the `d_ino` that `stat` reports for it (for a name under `--root`, the host directory's;
+  a host that reports none, such as Windows, gets the entry's position instead).
+- A listing of a scratch directory carries on after the last name it gave, so names removed or added between two
+  `getdents64` calls do not make it skip one. `lseek` back to an earlier `d_off` goes by position, so after removals
+  it can land further on than on Linux.
 - `lseek` `SEEK_DATA`/`SEEK_HOLE` treat every file as non-sparse: all of `[0, length)` is data and the only hole starts
   at the length, so a file grown by `ftruncate` (or a seek past the end and a write) reports no holes, where Linux reports
   them at page granularity (the reference returns `SEEK_HOLE` = 4096 for an 18-byte file extended to 65536 bytes).
@@ -738,7 +744,7 @@ These were last fully checked against the source at `main` (`6085cad`, 17 Dec 20
   with its own close-on-exec flag, as on Linux; descriptors above 1023 are refused.
 - `ioctl` answers `FIONBIO`, `FIOCLEX` and `FIONCLEX` on any open descriptor (`tests/linux-elf/src/fionbio.c`); every
   other request, terminal queries among them, is `ENOTTY`.
-- `pipe2` creates an in-memory 64 KiB pipe sharing the 256-file / 1024-descriptor scratch limits (`O_CLOEXEC` and
+- `pipe2` creates an in-memory 64 KiB pipe sharing the 4096-file / 1024-descriptor scratch limits (`O_CLOEXEC` and
   `O_NONBLOCK` are accepted; `read`/`readv` of an empty pipe while a write end is still open blocks the calling guest
   thread, or returns `EAGAIN` with `O_NONBLOCK` (set by `pipe2`, `fcntl(F_SETFL)` or `ioctl(FIONBIO)`); a
   write with no room waits or returns `EAGAIN` the same way, and one of up to 4096 bytes goes in whole or not at all; a
@@ -804,13 +810,15 @@ These were last fully checked against the source at `main` (`6085cad`, 17 Dec 20
 - `alarm`, `setitimer` and `getitimer` work for `ITIMER_REAL`: `SIGALRM` is noticed at system calls and at least every
   200,000 instructions, and it cuts short `nanosleep`, `clock_nanosleep` and `pause`, and a waiting `pselect6`,
   `epoll_pwait`, `read`, `write` or `flock`, with `EINTR` (`read`, `write` and `flock` run again under `SA_RESTART`).
-- It does not interrupt a blocked `futex` wait, or a sleep while another thread can run.
+- It does not interrupt a blocked `futex` wait.
 - With several threads, a `SIGALRM` that one thread takes can also make another thread's `pause` or `nanosleep` return
   `EINTR` with no handler run on that thread, where Linux leaves it waiting.
 - With `--deterministic` the timer counts one nanosecond per instruction on top of the virtual clock, so in a loop with
   no system call the engines can run the handler at different instructions.
-- Arming `ITIMER_VIRTUAL` or `ITIMER_PROF` stops the run; `ITIMER_REAL`'s `SIGALRM` handler is delivered to an unblocked
-  thread when more than one thread exists.
+- `ITIMER_VIRTUAL` and `ITIMER_PROF` count the CPU time of their process as one nanosecond for each instruction it
+  retires, so they do not follow the host's clock or the CPU-time clocks. No system time is kept apart: the two count
+  alike, and both are noticed between slices like `SIGALRM`.
+- `ITIMER_REAL`'s `SIGALRM` handler is delivered to an unblocked thread when more than one thread exists.
 - File times: a file under `--root` reads its times from the host, and a scratch file reads when it was made or last
   changed, or what `utimensat` (`touch -d`, `cp -p`, `tar`) set. What has no file of its own (a terminal, `/proc`)
   reads the time the run started. Renaming or linking a scratch file does not move its change time, and reading one
@@ -833,9 +841,7 @@ These were last fully checked against the source at `main` (`6085cad`, 17 Dec 20
 - answer for the descriptors above as Linux 7.0 does (`tests/linux-elf/src/select_kat.c`) and wait: for
   another guest thread, a timerfd in the read set, a `SIGALRM` for a signalfd in it, a handled signal (`EINTR`), or the
   timeout.
-- The limits: a timeout runs out only once no other guest thread can run (as for timed futex waits), so a program with a
-  thread that never blocks can wait past it;
-- the time left in the timeout is not reduced by time spent waiting for another thread;
+- The limits: the time left in the timeout is not reduced by time spent waiting for another thread;
 - the signal mask is applied only while the call waits, so a pending signal that it unblocks does not interrupt a call
   with a zero timeout;
 - and the descriptor table that bounds `nfds` does not stay large after a high descriptor is closed.
@@ -903,7 +909,7 @@ These were last fully checked against the source at `main` (`6085cad`, 17 Dec 20
 - Broader glibc workloads (NSS, complex dynamic binaries) remain lightly exercised.
 - Fault symbols of a PIE are not adjusted for its load base.
 - The guest is user 1000 with no supplementary groups: `setuid`/`setgid`/`setreuid`/`setregid`/`setresuid`/`setresgid`
-  succeed only for its own ids.
+  succeed only for its own ids. `setfsuid`/`setfsgid` answer 1000, the previous id, as Linux does.
 - There is no networking: `socket` fails with `EAFNOSUPPORT`; `sendfile` between two files copies (matching the Apple M3
   on 15 of 16 probe calls, [verify/sendfile](verify/sendfile/README.md)), but `sendfile` into a pipe or the terminal still
   fails with `EINVAL`.
@@ -1056,9 +1062,8 @@ on. The run can then exit 0 although the guest asked for something it did not ge
 these calls. A real kernel may implement the call, so a guest that takes its fallback path can behave differently from
 the same program on Linux.
 
-`--strict-syscalls` covers unknown numbers only. An unimplemented mode of a known syscall, delivery of a raised signal
-to a guest handler in a multi-threaded program and a non-zero `SVC #imm` stop with status 70 with or without it. The
-library `run_elf` is always strict. `diverge`, `ui` and `cargo-test` do not pass the flag.
+`--strict-syscalls` covers unknown numbers only. An unimplemented mode of a known syscall and a non-zero
+`SVC #imm` stop with status 70 with or without it. The library `run_elf` is always strict. `diverge`, `ui` and `cargo-test` do not pass the flag.
 
 ## Native execution (`--cpu=native`)
 
@@ -1072,6 +1077,12 @@ it does not do or show:
 
 - A `CASP` with `x18` in a register pair stops the run with a rewrite error, also if the program never reaches it
   (`casp_keeps_both_registers_of_each_pair`).
+
+### `mmap` has a 1 GiB address range.
+
+- Reserved space counts too: a `PROT_NONE` mapping that does not fit is `ENOMEM`, though Linux and the other engines
+  accept it. wasm3 reserves at least 8 GiB for a module's memory, so it stops with its own `memory allocation failed`
+  (`bench-vs-qemu` run 52083893454, 27 December 2026).
 
 ### Static executables only.
 
@@ -1098,7 +1109,7 @@ it does not do or show:
 
 ### `rt_sigqueueinfo` (`sigqueue`) is partial.
 
-- It reaches only the guest itself, and needs a single thread to enter a handler.
+- It reaches only the guest itself.
 - It differs from Linux here: at most 1024 real-time signals are held (then `tkill` and `sigqueue` give `EAGAIN`),
   whatever `RLIMIT_SIGPENDING` says; and a positive `si_code` with data past byte 48 of `siginfo` stops the run.
 

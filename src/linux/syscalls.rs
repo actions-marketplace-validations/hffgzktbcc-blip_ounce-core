@@ -4,7 +4,9 @@
 
 use super::elf::{PAGE, align_up};
 use super::layout::Layout;
-use super::signals::{CLD_CONTINUED, CLD_STOPPED, JobEvent, PendingSignal, SigWait, SignalRead, UNBLOCKABLE};
+use super::signals::{
+    CLD_CONTINUED, CLD_STOPPED, JobEvent, PendingSignal, SIGALRM, SIGPROF, SIGVTALRM, SigWait, SignalRead, UNBLOCKABLE,
+};
 use crate::mmu::memory::{Charge, Held, SharedFrame};
 use crate::mmu::{Memory, Permission};
 use std::cell::{Cell, Ref, RefCell, RefMut};
@@ -438,7 +440,7 @@ pub const MAX_OPEN_FDS: usize = 1024;
 /// One past the highest descriptor number. `install_fd`, `dup3`, `fcntl` and `ppoll` refuse a descriptor at or
 /// above this, and `getrlimit` / `prlimit64` report it as `RLIMIT_NOFILE`.
 const NOFILE_LIMIT: u32 = 1024;
-pub const MAX_SCRATCH_FILES: usize = 256;
+pub const MAX_SCRATCH_FILES: usize = 4096;
 pub const MAX_FILE_BYTES: usize = 64 * 1024 * 1024;
 pub const MAX_PIPE_BYTES: usize = 64 * 1024;
 /// Linux's `PIPE_BUF`: a write of up to this many bytes to a pipe goes in whole or not at all.
@@ -590,8 +592,8 @@ enum InodeKind {
     Symlink(String),
     /// A file under `--root`, read in full when opened (read-only; freed with its last descriptor)
     HostFile(Vec<u8>),
-    /// A directory under `--root`: its entries (name, `d_type`), `.` and `..` first, then sorted
-    HostDir(Vec<(String, u8)>),
+    /// A directory under `--root`: its entries (name, `d_type`, host inode), `.` and `..` first, then sorted
+    HostDir(Vec<(String, u8, u64)>),
 }
 
 /// The largest host file `--root` reads into the guest.
@@ -697,6 +699,9 @@ struct OpenFile {
     flags: u32,
     /// A directory descriptor's guest path, for `fchdir` and paths relative to it in `*at` calls
     dir: Option<String>,
+    /// Where the last `getdents64` of a scratch directory stopped, and the last name it gave: a call that starts
+    /// there resumes after that name, so removing or adding names in between does not make it skip one
+    listed: Option<(u64, String)>,
 }
 
 /// A file descriptor: the open file description it refers to, and its own close-on-exec flag.
@@ -853,11 +858,22 @@ pub enum Outcome {
 
 const ITIMER_REAL: u64 = 0;
 
-/// An armed `ITIMER_REAL`, in nanoseconds on [`Process::itimer_now`]'s clock.
+/// An armed interval timer, in nanoseconds: on [`Process::itimer_now`]'s clock for `ITIMER_REAL`, on the process's CPU
+/// time for `ITIMER_VIRTUAL` and `ITIMER_PROF`.
 #[derive(Clone)]
 pub(super) struct ITimer {
     deadline: u128,
     interval: u128,
+}
+
+/// Moves an expired timer on: a periodic one to its next expiry after `now`, a one shot off.
+fn rearm(slot: &mut Option<ITimer>, now: u128) {
+    if let Some(timer) = slot {
+        match now.saturating_sub(timer.deadline).checked_div(timer.interval) {
+            Some(missed) => timer.deadline += (missed + 1) * timer.interval,
+            None => *slot = None,
+        }
+    }
 }
 
 /// Total real host time `nanosleep`/`clock_nanosleep` may wait in one run without `--deterministic`. A guest
@@ -1029,6 +1045,10 @@ pub struct Process {
     real_slept_ns: u128,
     /// The `ITIMER_REAL` timer behind `alarm` and `setitimer`.
     pub(super) itimer: Option<ITimer>,
+    /// The CPU time of this process: one nanosecond for each instruction its threads retired.
+    cpu_ns: u128,
+    /// `ITIMER_VIRTUAL` and `ITIMER_PROF`. No system time is kept apart, so they count alike.
+    cpu_timers: [Option<ITimer>; 2],
     retired_instructions: u64,
     /// The nice value `setpriority` set, -20 to 19. It changes no scheduling.
     nice: i32,
@@ -1220,6 +1240,7 @@ impl Process {
                 offset: 0,
                 flags: O_RDONLY,
                 dir: None,
+                listed: None,
             },
         );
         std_files.insert(
@@ -1229,6 +1250,7 @@ impl Process {
                 offset: 0,
                 flags: O_WRONLY,
                 dir: None,
+                listed: None,
             },
         );
         std_files.insert(
@@ -1238,6 +1260,7 @@ impl Process {
                 offset: 0,
                 flags: O_WRONLY,
                 dir: None,
+                listed: None,
             },
         );
 
@@ -1362,6 +1385,8 @@ impl Process {
             deterministic_ticks: None,
             real_slept_ns: 0,
             itimer: None,
+            cpu_ns: 0,
+            cpu_timers: [None, None],
             retired_instructions: 0,
             nice: 0,
             sched_policy: SCHED_OTHER,
@@ -1470,6 +1495,7 @@ impl Process {
             offset: 0,
             flags,
             dir: None,
+            listed: None,
         };
         match self.alloc_fd(file, flags & O_CLOEXEC != 0, 0) {
             Ok(fd) => fd as i64,
@@ -1617,6 +1643,7 @@ impl Process {
             offset: 0,
             flags: O_RDWR | (flags & PIDFD_NONBLOCK),
             dir: None,
+            listed: None,
         };
         self.alloc_fd(file, true, 0)
     }
@@ -1743,6 +1770,7 @@ impl Process {
                     offset: 0,
                     flags,
                     dir,
+                    listed: None,
                 };
                 match self.alloc_fd(anew, cloexec, 0) {
                     Ok(new) => new as i64,
@@ -2039,8 +2067,19 @@ impl Process {
             if writes {
                 return -EISDIR;
             }
-            let mut entries = vec![(".".to_string(), 4u8), ("..".to_string(), 4u8)];
-            let mut children: Vec<(String, u8)> = std::fs::read_dir(&real)
+            // the guest's root is its own parent
+            let parent_ino = if norm == "/" {
+                host_ino(&meta)
+            } else {
+                real.parent()
+                    .and_then(|p| std::fs::metadata(p).ok())
+                    .map_or(0, |m| host_ino(&m))
+            };
+            let mut entries = vec![
+                (".".to_string(), 4u8, host_ino(&meta)),
+                ("..".to_string(), 4u8, parent_ino),
+            ];
+            let mut children: Vec<(String, u8, u64)> = std::fs::read_dir(&real)
                 .map(|rd| {
                     rd.filter_map(Result::ok)
                         .map(|e| {
@@ -2051,7 +2090,7 @@ impl Process {
                                 Some(t) if t.is_file() => 8,
                                 _ => 0,
                             };
-                            (e.file_name().to_string_lossy().into_owned(), d_type)
+                            (e.file_name().to_string_lossy().into_owned(), d_type, host_entry_ino(&e))
                         })
                         .collect()
                 })
@@ -2111,6 +2150,7 @@ impl Process {
             offset: 0,
             flags,
             dir: meta.is_dir().then(|| norm.to_string()),
+            listed: None,
         };
         match self.alloc_fd(file, flags & O_CLOEXEC != 0, 0) {
             Ok(fd) => fd as i64,
@@ -2145,12 +2185,22 @@ impl Process {
         };
         let dentries = self.dentries();
         let inodes = self.inodes();
-        let entries: std::borrow::Cow<[(String, u8)]> = match inodes.get(&ino).map(|i| &i.kind) {
+        let entries: std::borrow::Cow<[(String, u8, u64)]> = match inodes.get(&ino).map(|i| &i.kind) {
             Some(InodeKind::HostDir(e)) => e.into(),
             // `/tmp`, `/var/tmp`, or a scratch subdirectory: `.`, `..`, then direct children, sorted
             Some(InodeKind::Directory) => {
-                let prefix = format!("{}/", file.dir.as_deref().unwrap_or("/tmp"));
-                let mut listing = vec![(".".to_string(), 4u8), ("..".to_string(), 4u8)];
+                let dir = file.dir.as_deref().unwrap_or("/tmp");
+                let prefix = format!("{dir}/");
+                let parent = match dir.rsplit_once('/') {
+                    Some(("", _)) | None => "/",
+                    Some((parent, _)) => parent,
+                };
+                // the number `fstatat` gives the same name
+                let ino_of = |path: &str| self.stat_norm(path, AT_SYMLINK_NOFOLLOW).map_or(0, |m| m.ino);
+                let mut listing = vec![
+                    (".".to_string(), 4u8, ino_of(dir)),
+                    ("..".to_string(), 4u8, ino_of(parent)),
+                ];
                 for (path, &child_ino) in dentries.iter() {
                     if let Some(name) = path.strip_prefix(&prefix)
                         && !name.contains('/')
@@ -2160,22 +2210,29 @@ impl Process {
                             Some(InodeKind::Symlink(_)) => 10u8,
                             _ => 8u8,
                         };
-                        listing.push((name.to_string(), d_type));
+                        listing.push((name.to_string(), d_type, ino_of(path)));
                     }
                 }
                 listing.into()
             }
             _ => return Outcome::Return(-ENOTDIR),
         };
+        // only a scratch directory changes while it is listed; its names follow `.` and `..` in order
+        let scratch = matches!(entries, std::borrow::Cow::Owned(_));
         let mut buf = Vec::new();
-        let mut next = file.offset as usize;
-        while let Some((name, d_type)) = entries.get(next) {
+        let mut next = match &file.listed {
+            Some((at, last)) if *at == file.offset => 2 + entries[2..].partition_point(|e| e.0 <= *last),
+            _ => file.offset as usize,
+        };
+        while let Some((name, d_type, entry_ino)) = entries.get(next) {
             let reclen = (19 + name.len() + 1).next_multiple_of(8);
             if buf.len() + reclen > count as usize {
                 break;
             }
             let mut rec = vec![0u8; reclen];
-            rec[0..8].copy_from_slice(&(ino * 4096 + next as u64 + 1).to_le_bytes());
+            // never 0, which a C library takes for a deleted entry
+            let d_ino = if *entry_ino == 0 { next as u64 + 1 } else { *entry_ino };
+            rec[0..8].copy_from_slice(&d_ino.to_le_bytes());
             rec[8..16].copy_from_slice(&(next as i64 + 1).to_le_bytes());
             rec[16..18].copy_from_slice(&(reclen as u16).to_le_bytes());
             rec[18] = *d_type;
@@ -2189,7 +2246,14 @@ impl Process {
         if mmu.write_bytes(dirp, &buf).is_err() {
             return Outcome::Return(-EFAULT);
         }
-        desc_mut(&self.files, &mut self.descs_mut(), fd32).unwrap().offset = next as u64;
+        let listed = match entries.get(next.wrapping_sub(1)) {
+            Some((name, ..)) if scratch && next > 2 => Some((next as u64, name.clone())),
+            _ => None,
+        };
+        let mut descs = self.descs_mut();
+        let desc = desc_mut(&self.files, &mut descs, fd32).unwrap();
+        desc.offset = next as u64;
+        desc.listed = listed;
         Outcome::Return(buf.len() as i64)
     }
 
@@ -2467,6 +2531,8 @@ impl Process {
         child.current_tid = pid;
         child.thread_sigstate.clear();
         child.itimer = None;
+        child.cpu_ns = 0;
+        child.cpu_timers = [None, None];
         child.sched_policy &= !SCHED_RESET_ON_FORK;
         let inherited: Vec<u64> = child.files.values().map(|f| f.desc).collect();
         for desc in inherited {
@@ -3399,6 +3465,10 @@ impl Process {
                 _ => -ESRCH,
             },
             SYS_GETUID | SYS_GETEUID => UID as i64,
+            // setfsuid and setfsgid never fail: they return the previous id. The guest may change to its own ids only,
+            // so that is always its one uid or gid.
+            151 => UID as i64,
+            152 => GID as i64,
             // the guest is an unprivileged user: it may "change" to its own ids only (setre[su]id and setre[s]gid
             // take -1 to keep one), and it is in no supplementary group
             146 => {
@@ -3617,6 +3687,7 @@ impl Process {
                     offset: 0,
                     flags,
                     dir: None,
+                    listed: None,
                 },
                 cloexec,
                 0,
@@ -3640,6 +3711,7 @@ impl Process {
                     offset: 0,
                     flags,
                     dir: None,
+                    listed: None,
                 },
                 cloexec,
                 0,
@@ -3662,6 +3734,7 @@ impl Process {
                     offset: 0,
                     flags,
                     dir: Some(norm.clone()),
+                    listed: None,
                 },
                 cloexec,
                 0,
@@ -3681,6 +3754,7 @@ impl Process {
                     offset: 0,
                     flags,
                     dir: Some(norm.clone()),
+                    listed: None,
                 },
                 cloexec,
                 0,
@@ -3700,6 +3774,7 @@ impl Process {
                     offset: 0,
                     flags,
                     dir: Some(norm.clone()),
+                    listed: None,
                 },
                 cloexec,
                 0,
@@ -3747,6 +3822,7 @@ impl Process {
                     offset: 0,
                     flags,
                     dir: is_dir.then_some(norm),
+                    listed: None,
                 },
                 cloexec,
                 0,
@@ -3785,6 +3861,7 @@ impl Process {
                     offset: 0,
                     flags,
                     dir: None,
+                    listed: None,
                 },
                 cloexec,
                 0,
@@ -3819,6 +3896,7 @@ impl Process {
                 offset: 0,
                 flags: flags & !O_TMPFILE,
                 dir: None,
+                listed: None,
             },
             cloexec,
             0,
@@ -3872,6 +3950,7 @@ impl Process {
                 offset: 0,
                 flags: O_RDWR,
                 dir: None,
+                listed: None,
             },
             cloexec,
             0,
@@ -4078,6 +4157,7 @@ impl Process {
                 offset: 0,
                 flags: O_RDWR | (flags & O_NONBLOCK),
                 dir: None,
+                listed: None,
             };
             match self.alloc_fd(file, flags & O_CLOEXEC != 0, 0) {
                 Ok(fd) => fds[i] = fd,
@@ -4132,6 +4212,7 @@ impl Process {
                 offset: 0,
                 flags: O_RDONLY | nonblock,
                 dir: None,
+                listed: None,
             },
             cloexec,
             0,
@@ -4148,6 +4229,7 @@ impl Process {
                 offset: 0,
                 flags: O_WRONLY | nonblock,
                 dir: None,
+                listed: None,
             },
             cloexec,
             0,
@@ -6175,6 +6257,7 @@ impl Process {
                 offset: 0,
                 flags: O_RDWR | flags & O_NONBLOCK,
                 dir: None,
+                listed: None,
             };
             return match self.alloc_fd(file, flags & O_CLOEXEC != 0, 0) {
                 Ok(fd) => {
@@ -6411,6 +6494,7 @@ impl Process {
             offset: 0,
             flags: O_RDWR,
             dir: None,
+            listed: None,
         };
         match self.alloc_fd(file, flags != 0, 0) {
             Ok(fd) => {
@@ -7104,20 +7188,25 @@ impl Process {
         }
         let norm = self.resolve(dirfd, &path_str)?;
         let norm = self.resolve_scratch_links(&norm, flags & AT_SYMLINK_NOFOLLOW == 0 || path_str.ends_with('/'))?;
-        if self.is_under_exe_link(&norm) {
+        if self.is_exe_link(&norm) && path_str.ends_with('/') {
             return Err(-ENOTDIR);
         }
-        if self.is_exe_link(&norm) {
-            if path_str.ends_with('/') {
-                return Err(-ENOTDIR);
-            }
+        self.stat_norm(&norm, flags)
+    }
+
+    /// What `fstatat` with `flags` says about `norm`, a resolved absolute guest path.
+    fn stat_norm(&self, norm: &str, flags: i32) -> Result<StatMeta, i64> {
+        if self.is_under_exe_link(norm) {
+            return Err(-ENOTDIR);
+        }
+        if self.is_exe_link(norm) {
             if flags & AT_SYMLINK_NOFOLLOW != 0 {
                 return Ok(StatMeta::new(6, EXE_LINK_INO, 0o120777, 1, 0, 0));
             }
             let size = self.exe_image_len().ok_or(-ENOENT)?;
             return Ok(StatMeta::new(11, EXE_INO, 0o100755, 1, 0, size as i64));
         }
-        if let Some(fd) = self.fd_link(&norm) {
+        if let Some(fd) = self.fd_link(norm) {
             let target = self.stat_fd_meta(u64::from(fd)).map_err(|_| -ENOENT)?;
             return Ok(if flags & AT_SYMLINK_NOFOLLOW != 0 {
                 StatMeta::new(6, FD_LINK_INO + u64::from(fd), 0o120700, 1, 0, 64)
@@ -7125,8 +7214,8 @@ impl Process {
                 target
             });
         }
-        if !self.is_allowed_path(&norm) {
-            let real = self.host_lookup(&norm, flags & AT_SYMLINK_NOFOLLOW == 0)?;
+        if !self.is_allowed_path(norm) {
+            let real = self.host_lookup(norm, flags & AT_SYMLINK_NOFOLLOW == 0)?;
             let Ok(meta) = std::fs::symlink_metadata(&real) else {
                 return Err(-ENOENT);
             };
@@ -7166,7 +7255,7 @@ impl Process {
         if norm == "/dev" {
             return Ok(StatMeta::new(5, 3, 0o40755, 2, 0, 4096));
         }
-        if let Some(&ino) = self.dentries().get(&norm)
+        if let Some(&ino) = self.dentries().get(norm)
             && let Some(inode) = self.inodes().get(&ino)
         {
             let size = match &inode.kind {
@@ -7695,6 +7784,7 @@ impl Process {
             offset: 0,
             flags: O_RDWR | (flags & O_NONBLOCK),
             dir: None,
+            listed: None,
         };
         match self.alloc_fd(file, flags & O_CLOEXEC != 0, 0) {
             Ok(fd) => fd as i64,
@@ -7754,6 +7844,7 @@ impl Process {
             offset: 0,
             flags: O_RDWR | (flags & O_NONBLOCK),
             dir: None,
+            listed: None,
         };
         match self.alloc_fd(file, flags & O_CLOEXEC != 0, 0) {
             Ok(fd) => fd as i64,
@@ -9014,20 +9105,33 @@ impl Process {
     /// pending standard signal does. `Return(0)` unless the signal's default action ends the run.
     pub(super) fn fire_itimer(&mut self) -> Outcome {
         let now = self.itimer_now();
-        if let Some(timer) = &mut self.itimer {
-            match now.saturating_sub(timer.deadline).checked_div(timer.interval) {
-                Some(missed) => timer.deadline += (missed + 1) * timer.interval,
-                None => self.itimer = None, // one shot
-            }
-        }
-        self.send_alarm()
+        rearm(&mut self.itimer, now);
+        self.send_timer_signal(SIGALRM)
+    }
+
+    /// The process's threads retired `instructions` more.
+    pub(super) fn ran(&mut self, instructions: usize) {
+        self.cpu_ns += instructions as u128;
+    }
+
+    /// Raises `SIGVTALRM` or `SIGPROF` for a CPU-time timer that is due, re-arming as [`Process::fire_itimer`] does.
+    pub(super) fn fire_cpu_timer(&mut self) -> Option<Outcome> {
+        let now = self.cpu_ns;
+        let due = |timer: &Option<ITimer>| timer.as_ref().is_some_and(|t| t.deadline <= now);
+        let which = self.cpu_timers.iter().position(due)?;
+        rearm(&mut self.cpu_timers[which], now);
+        Some(self.send_timer_signal([SIGVTALRM, SIGPROF][which]))
     }
 
     /// The `(interval, value)` pair `getitimer` reports, in nanoseconds. An armed timer never reads as zero.
     fn itimer_read(&self, which: u64) -> (u128, u128) {
-        match &self.itimer {
-            Some(t) if which == ITIMER_REAL => (t.interval, t.deadline.saturating_sub(self.itimer_now()).max(1000)),
-            _ => (0, 0),
+        let (timer, now) = match which {
+            ITIMER_REAL => (&self.itimer, self.itimer_now()),
+            _ => (&self.cpu_timers[which as usize - 1], self.cpu_ns),
+        };
+        match timer {
+            Some(t) => (t.interval, t.deadline.saturating_sub(now).max(1000)),
+            None => (0, 0),
         }
     }
 
@@ -9052,7 +9156,7 @@ impl Process {
         self.write_itimer(curr, self.itimer_read(which), mmu)
     }
 
-    /// `setitimer(which, new, old)`. Only `ITIMER_REAL` runs; arming a CPU-time timer stops the run.
+    /// `setitimer(which, new, old)`.
     fn sys_setitimer(&mut self, which: u64, new: u64, old: u64, mmu: &mut Memory) -> Outcome {
         let which = u64::from(which as u32);
         let mut ns = [0u128; 2];
@@ -9075,18 +9179,18 @@ impl Process {
             return Outcome::Return(-EINVAL);
         }
         let [interval, value] = ns;
-        if which != ITIMER_REAL && value != 0 {
-            return Outcome::Unimplemented(format!(
-                "setitimer on CPU-time timer {which} (only ITIMER_REAL is built)"
-            ));
-        }
         let before = self.itimer_read(which);
-        if which == ITIMER_REAL {
-            self.itimer = (value != 0).then(|| ITimer {
-                deadline: self.itimer_now() + value,
-                interval,
-            });
-        }
+        let (timer, now) = match which {
+            ITIMER_REAL => {
+                let now = self.itimer_now();
+                (&mut self.itimer, now)
+            }
+            _ => (&mut self.cpu_timers[which as usize - 1], self.cpu_ns),
+        };
+        *timer = (value != 0).then(|| ITimer {
+            deadline: now + value,
+            interval,
+        });
         Outcome::Return(if old != 0 {
             self.write_itimer(old, before, mmu)
         } else {
@@ -9382,6 +9486,8 @@ pub fn syscall_name(nr: u64) -> Option<&'static str> {
         148 => "getresuid",
         149 => "setresgid",
         150 => "getresgid",
+        151 => "setfsuid",
+        152 => "setfsgid",
         154 => "setpgid",
         155 => "getpgid",
         156 => "getsid",
@@ -9676,6 +9782,19 @@ fn host_ino(meta: &std::fs::Metadata) -> u64 {
     #[cfg(not(unix))]
     {
         let _ = meta;
+        0
+    }
+}
+
+/// The inode number the host's directory listing gives an entry.
+fn host_entry_ino(entry: &std::fs::DirEntry) -> u64 {
+    #[cfg(unix)]
+    {
+        std::os::unix::fs::DirEntryExt::ino(entry)
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = entry;
         0
     }
 }
